@@ -61,6 +61,86 @@ def _cmd_health(args) -> int:
     return code
 
 
+def _passphrase(args, confirm=False):
+    import getpass
+    import os
+
+    if getattr(args, "no_passphrase", False):
+        return None
+    if args.passphrase_env:
+        value = os.environ.get(args.passphrase_env)
+        if not value:
+            raise SystemExit(f"mirage: environment variable {args.passphrase_env} is empty")
+        return value
+    if not sys.stdin.isatty():
+        raise SystemExit("mirage: no TTY for the CA passphrase; use --passphrase-env VAR")
+    value = getpass.getpass("CA key passphrase: ")
+    if confirm and getpass.getpass("Repeat passphrase: ") != value:
+        raise SystemExit("mirage: passphrases do not match")
+    if confirm and len(value) < 12:
+        raise SystemExit("mirage: use a passphrase of at least 12 characters")
+    return value
+
+
+def _ca_passphrase(args):
+    from . import pki
+
+    return _passphrase(args) if pki._ca_pass(args.ca_dir) else None
+
+
+def _cmd_pki(args) -> int:
+    import os
+
+    from . import pki
+
+    try:
+        if args.pki_cmd == "init-ca":
+            crt = pki.init_ca(args.ca_dir, args.name, args.days, _passphrase(args, confirm=True),
+                              crl_days=args.crl_days)
+            print(f"CA created: {crt}\nfingerprint: {pki.fingerprint(crt)}")
+            print("Keep this directory offline; copy only ca.crt and crl.pem to sensors.")
+        elif args.pki_cmd == "request":
+            key, csr = pki.create_request(args.pki_dir, args.name, args.key_type)
+            print(f"pending key: {key}\nCSR: {csr}  (send it to the CA; the key never leaves)")
+        elif args.pki_cmd == "sign":
+            pki.sign_csr(args.ca_dir, args.csr, args.out, args.name, args.days,
+                         _ca_passphrase(args), args.dns or ())
+            print(f"issued {args.out} (fingerprint {pki.fingerprint(args.out)})")
+        elif args.pki_cmd == "install":
+            fp = pki.install(args.pki_dir, args.cert, args.ca_cert, args.crl)
+            print(f"installed signing certificate {fp}; restart Mirage to use it")
+        elif args.pki_cmd in ("issue", "rotate"):
+            fp = pki.issue(args.ca_dir, args.pki_dir, args.name, args.days, _ca_passphrase(args),
+                           args.key_type, args.dns or ())
+            print(f"installed signing certificate {fp} in {args.pki_dir}")
+            if args.pki_cmd == "rotate":
+                print("Restart Mirage now; the previous certificate stays in certs/ for "
+                      "verifying older checkpoints.")
+        elif args.pki_cmd == "revoke":
+            crl = pki.revoke(args.ca_dir, args.cert, args.reason, _ca_passphrase(args))
+            print(f"revoked; new CRL: {crl} (publish it to every sensor and verifier)")
+        elif args.pki_cmd == "crl":
+            crl = pki.gen_crl(args.ca_dir, _ca_passphrase(args), args.publish_to)
+            print(f"CRL written: {crl}")
+        elif args.pki_cmd == "check":
+            res = pki.check(args.pki_dir, args.warn_days, args.log_dir)
+            for k in ("subject", "issuer", "not_after", "fingerprint"):
+                if k in res.info:
+                    print(f"{k:12} {res.info[k]}")
+            for w in res.warnings:
+                print(f"WARNING: {w}")
+            for e in res.errors:
+                print(f"ERROR: {e}")
+            print("PKI: OK" if res.ok else "PKI: FAILED")
+            return 0 if res.ok else 1
+        elif args.pki_cmd == "fingerprint":
+            print(pki.fingerprint(args.cert))
+    except (pki.PKIError, OSError) as e:
+        print(f"mirage pki: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_credential_key(args) -> int:
     from .redact import CredentialRedactor
 
@@ -71,6 +151,73 @@ def _cmd_credential_key(args) -> int:
         return 1
     print(f"wrote credential fingerprint key to {args.path} (mode 0600)")
     return 0
+
+
+def _add_pki_parser(sub):
+    p = sub.add_parser("pki", help="manage the checkpoint-signing PKI")
+    ps = p.add_subparsers(dest="pki_cmd", required=True)
+    default_pki = "/etc/mirage/pki"
+
+    def ca(sp):
+        sp.add_argument("--ca-dir", required=True, help="CA directory (keep offline)")
+        sp.add_argument("--passphrase-env", metavar="VAR",
+                        help="read the CA passphrase from this environment variable")
+
+    s = ps.add_parser("init-ca", help="create a root CA")
+    ca(s)
+    s.add_argument("--name", default="Mirage Root CA")
+    s.add_argument("--days", type=int, default=3650)
+    s.add_argument("--crl-days", type=int, default=30, help="CRL validity (refresh before)")
+    s.add_argument("--no-passphrase", action="store_true",
+                   help="store the CA key unencrypted (labs/tests only)")
+
+    s = ps.add_parser("request", help="create the sensor signing key and a CSR")
+    s.add_argument("--pki-dir", default=default_pki)
+    s.add_argument("--name", required=True, help="sensor name (DNS-style)")
+    s.add_argument("--key-type", choices=["ec", "rsa"], default="ec")
+
+    s = ps.add_parser("sign", help="CA: issue a signing certificate for a CSR")
+    ca(s)
+    s.add_argument("--csr", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--name", required=True)
+    s.add_argument("--days", type=int, default=365)
+    s.add_argument("--dns", nargs="*", help="additional DNS subjectAltNames")
+
+    s = ps.add_parser("install", help="sensor: activate an issued certificate")
+    s.add_argument("--pki-dir", default=default_pki)
+    s.add_argument("--cert", required=True)
+    s.add_argument("--ca-cert", required=True)
+    s.add_argument("--crl")
+
+    for cmd, desc in (("issue", "single host: request + sign + install"),
+                      ("rotate", "replace the signing key and certificate")):
+        s = ps.add_parser(cmd, help=desc)
+        ca(s)
+        s.add_argument("--pki-dir", default=default_pki)
+        s.add_argument("--name", help="sensor name (default: short hostname)")
+        s.add_argument("--days", type=int, default=365)
+        s.add_argument("--key-type", choices=["ec", "rsa"], default="ec")
+        s.add_argument("--dns", nargs="*", help="additional DNS subjectAltNames")
+
+    s = ps.add_parser("revoke", help="revoke a certificate and regenerate the CRL")
+    ca(s)
+    s.add_argument("--cert", required=True)
+    s.add_argument("--reason", default="keyCompromise")
+
+    s = ps.add_parser("crl", help="regenerate (and optionally publish) the CRL")
+    ca(s)
+    s.add_argument("--publish-to", metavar="DIR")
+
+    s = ps.add_parser("check", help="validate the installed signing identity")
+    s.add_argument("--pki-dir", default=default_pki)
+    s.add_argument("--warn-days", type=int, default=30)
+    s.add_argument("--log-dir", default="/var/lib/mirage",
+                   help="evidence directory the key must not live in")
+
+    s = ps.add_parser("fingerprint", help="print a certificate's SHA-256 fingerprint")
+    s.add_argument("cert")
+    p.set_defaults(func=_cmd_pki)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,6 +249,8 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--max-age", type=float, default=30.0,
                    help="seconds after which the file counts as stale")
     h.set_defaults(func=_cmd_health)
+
+    _add_pki_parser(sub)
 
     k = sub.add_parser("credential-key", help="create a persistent credential fingerprint key")
     k.add_argument("path")
