@@ -64,8 +64,12 @@ class Config:
     max_sessions_per_source: int = _section("limits", 16)
     # [vault]
     log_file: str = _section("vault", "/var/lib/mirage/events.jsonl")
-    signing_key: str = _section("vault", "/opt/mirage/pki/mirage.key")
+    pki_dir: str = _section("vault", "/etc/mirage/pki")
     checkpoint_every: int = _section("vault", 5)
+    checkpoint_interval: int = _section("vault", 30)
+    checkpoint_mirror: str = _section("vault", "")
+    checkpoint_syslog: bool = _section("vault", False)
+    cert_warn_days: int = _section("vault", 30)
     fsync: bool = _section("vault", True)
 
     @property
@@ -85,8 +89,8 @@ class Config:
             raise ConfigError(f"unknown backend {self.backend!r}")
         if not 0 < self.tarpit_threshold <= self.block_threshold <= 1:
             raise ConfigError("require 0 < tarpit_threshold <= block_threshold <= 1")
-        if self.checkpoint_every < 1:
-            raise ConfigError("checkpoint_every must be >= 1")
+        if self.checkpoint_every < 1 or self.checkpoint_interval < 1:
+            raise ConfigError("checkpoint_every and checkpoint_interval must be >= 1")
         if self.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR"):
             raise ConfigError(f"invalid log_level {self.log_level!r}")
         if self.credential_mode not in ("hmac", "length"):

@@ -14,9 +14,11 @@ from .decoys import SessionLimiter, start_decoys
 from .ips import IPS, discover_infrastructure, parse_networks
 from .profiler import Profiler
 from .redact import CredentialRedactor, clean
+from . import pki
+from .checkpoint import Signer
 from .health import write_atomic
 from .sensor import SynSensor
-from .vault import Vault
+from .vault import Vault, VaultError
 
 log = logging.getLogger("mirage")
 event_log = logging.getLogger("mirage.events")
@@ -32,8 +34,9 @@ class Mirage:
         self.cfg = cfg
         self.redactor = redactor or CredentialRedactor.from_file(
             cfg.credential_key_file, mode=cfg.credential_mode, hash_users=cfg.hash_usernames)
-        self.vault = vault or Vault(cfg.log_file, cfg.signing_key, every=cfg.checkpoint_every,
-                                    fsync=cfg.fsync)
+        self.cert_not_after = None
+        self.cert_warning: str | None = None
+        self.vault = vault or self._build_vault(cfg)
         self.ips = ips or self._build_ips(cfg)
         self.ignore = parse_networks(cfg.ignore)
         self.profiler = profiler or Profiler(cfg.max_sources, cfg.profile_idle_ttl)
@@ -51,6 +54,27 @@ class Mirage:
         self.servers: list = []
         self.tasks: list = []
         self._stop: asyncio.Event | None = None
+
+    def _build_vault(self, cfg):
+        """Refuse to start unless the signing identity is sound (see pki.check)."""
+        log_dir = os.path.dirname(os.path.abspath(cfg.log_file))
+        res = pki.check(cfg.pki_dir, cfg.cert_warn_days, log_dir=log_dir)
+        if not res.ok:
+            raise VaultError("signing identity rejected: " + "; ".join(res.errors))
+        for w in res.warnings:
+            log.warning("PKI: %s", w)
+            self.cert_warning = w
+        if cfg.checkpoint_mirror and os.path.realpath(os.path.dirname(
+                os.path.abspath(cfg.checkpoint_mirror))) == os.path.realpath(log_dir):
+            log.warning("checkpoint_mirror is in the evidence directory; it then provides no "
+                        "independent anchor")
+        self.cert_not_after = res.info["not_after"].timestamp()
+        log.info("signing checkpoints with certificate %s (expires %s)",
+                 res.info["fingerprint"][:16], res.info["not_after"].date())
+        signer = Signer(os.path.join(cfg.pki_dir, pki.SIGNING_KEY), res.info["fingerprint"])
+        return Vault(cfg.log_file, signer, every=cfg.checkpoint_every, fsync=cfg.fsync,
+                     interval=cfg.checkpoint_interval, mirror=cfg.checkpoint_mirror or None,
+                     use_syslog=cfg.checkpoint_syslog)
 
     @staticmethod
     def _build_ips(cfg):
@@ -150,6 +174,7 @@ class Mirage:
             "vault": {"records": getattr(self.vault, "n", None),
                       "signed": getattr(self.vault, "signed_n", None),
                       "last_checkpoint": getattr(self.vault, "last_checkpoint", None),
+                      "certificate_expires": self.cert_not_after,
                       "error": self.vault_error},
         }
         if self.sensor is not None:
@@ -158,6 +183,8 @@ class Mirage:
                 problems.append(f"sensor {self.sensor.state}: {self.sensor.last_error}")
         else:
             components["sensor"] = {"state": "disabled"}
+        if self.cert_warning:
+            problems.append(self.cert_warning)
         if self.dropped:
             problems.append(f"{self.dropped} event(s) dropped under load")
         if components["ips"]["failures"]:
@@ -202,6 +229,19 @@ class Mirage:
             await asyncio.sleep(5)
             await asyncio.to_thread(self.ips.reap)
             self.profiler.expire()
+            if hasattr(self.vault, "maybe_checkpoint"):
+                try:
+                    await asyncio.to_thread(self.vault.maybe_checkpoint)
+                except Exception as e:
+                    self.vault_error = f"checkpoint failed: {e}"
+                    log.error("%s", self.vault_error)
+            if self.cert_not_after is not None:
+                left = self.cert_not_after - time.time()
+                if left <= 0:
+                    self.fail("signing certificate has expired; rotate it "
+                              "(`mirage pki rotate`) and restart")
+                elif left < self.cfg.cert_warn_days * 86400:
+                    self.cert_warning = f"signing certificate expires in {int(left // 86400)} day(s)"
 
     async def _consume(self):
         while True:

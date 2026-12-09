@@ -1,19 +1,24 @@
 """Hash-chained JSONL evidence log with periodic OpenSSL RSA-SHA256 checkpoints."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import logging
 import os
-import subprocess
 import threading
 import time
+
+from . import checkpoint
+from .checkpoint import Signer
 
 try:  # POSIX advisory locking; not available on Windows
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None
+try:
+    import syslog
+except ImportError:  # pragma: no cover
+    syslog = None
 
 log = logging.getLogger("mirage.vault")
 
@@ -68,26 +73,58 @@ def scan(path: str):
 
 
 class Vault:
-    """Append-only, hash-chained evidence log.
+    """Append-only, hash-chained evidence log with signed, chained checkpoints.
 
     Each record is ``{ts, prev, event, hash}``; ``hash`` is the SHA-256 of the
-    canonical JSON of the other three fields. Every *every* records (and on
-    shutdown) the chain head is signed with an RSA key via OpenSSL.
+    canonical JSON of the other three fields. The chain head is signed (see
+    :mod:`mirage.checkpoint`) every *every* records, when *interval* seconds
+    have passed with unsigned records (via :meth:`maybe_checkpoint`), and on
+    shutdown. Checkpoints can be copied to *mirror* (another file system) and
+    to syslog, so that a truncated log can be detected against an external
+    anchor.
     """
 
-    def __init__(self, path, key, every=5, fsync=True):
-        self.path, self.key, self.every, self.fsync = path, key, every, fsync
+    def __init__(self, path, signer: Signer | None, every=5, fsync=True, interval=30.0,
+                 mirror: str | None = None, use_syslog: bool = False):
+        self.path, self.signer, self.every, self.fsync = path, signer, every, fsync
+        self.interval, self.mirror, self.use_syslog = interval, mirror, use_syslog
+        self.cp_path = path + ".checkpoints"
         self.lock = threading.Lock()
         self.prev, self.n, self.signed_n = GENESIS, 0, 0
+        self.cp_seq, self.cp_prev = 0, GENESIS
         self.last_checkpoint: float | None = None
         self._lockfile = None
         self._acquire_writer_lock()
-        if os.path.exists(path):  # on restart, continue the existing chain
-            self.prev, self.n, partial = scan(path)
+        try:
+            partial = None
+            if os.path.exists(path):  # on restart, continue the existing chain
+                self.prev, self.n, partial = scan(path)
+                log.info("continuing evidence chain at record %d", self.n)
+            self._load_checkpoints()
             if partial is not None:
                 self._recover(partial)
-            self.signed_n = self.n  # unknown: re-sign the head at the next checkpoint
-            log.info("continuing evidence chain at record %d", self.n)
+        except BaseException:
+            self.close()
+            raise
+
+    def _load_checkpoints(self):
+        if not os.path.exists(self.cp_path):
+            return
+        with open(self.cp_path, "rb") as f:
+            data = f.read()
+        if data and not data.endswith(b"\n"):  # torn checkpoint line from a crash
+            log.warning("checkpoint file ends with an incomplete line; terminating it")
+            with open(self.cp_path, "ab") as f:
+                f.write(b"\n")
+        for line in data.decode(errors="replace").splitlines():
+            cp = checkpoint.parse(line)
+            if cp is None:
+                continue
+            if cp["n"] > self.n:
+                raise VaultError("checkpoint file is ahead of the log (log truncated?)")
+            self.cp_seq += 1
+            self.cp_prev = checkpoint.line_hash(line)
+            self.signed_n = cp["n"]
 
     def _acquire_writer_lock(self):
         """Prevent two daemons from interleaving writes to the same chain."""
@@ -98,6 +135,7 @@ class Vault:
             fcntl.flock(self._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lockfile.close()
+            self._lockfile = None
             raise VaultError(f"{self.path} is in use by another Mirage process") from None
 
     def close(self):
@@ -132,35 +170,56 @@ class Vault:
     def digest(rec):
         return digest(rec)
 
+    def _write(self, path, line: bytes):
+        with open(path, "ab") as f:  # append mode also works with chattr +a
+            f.write(line)
+            f.flush()
+            if self.fsync:
+                os.fsync(f.fileno())
+
     def append(self, event):
         with self.lock:
             rec = {"ts": round(time.time(), 3), "prev": self.prev, "event": event}
             rec["hash"] = digest(rec)
-            line = (json.dumps(rec, sort_keys=True) + "\n").encode()
-            with open(self.path, "ab") as f:  # append mode also works with chattr +a
-                f.write(line)
-                f.flush()
-                if self.fsync:
-                    os.fsync(f.fileno())
+            self._write(self.path, (json.dumps(rec, sort_keys=True) + "\n").encode())
             self.prev, self.n = rec["hash"], self.n + 1
-            if self.n % self.every == 0:
+            if self.n - self.signed_n >= self.every:
                 self._checkpoint()
 
+    @property
+    def unsigned(self) -> int:
+        return self.n - self.signed_n
+
     def checkpoint(self):
+        """Sign the current head if any record is not yet covered by a checkpoint."""
         with self.lock:
             self._checkpoint()
 
+    def maybe_checkpoint(self, now=None):
+        """Time-based checkpoint: bounds how long a record can stay unsigned."""
+        now = time.time() if now is None else now
+        with self.lock:
+            if self.unsigned and (self.last_checkpoint is None
+                                  or now - self.last_checkpoint >= self.interval):
+                self._checkpoint()
+
     def _checkpoint(self):
-        if self.n == 0:
+        if self.n == self.signed_n or self.signer is None:
             return
-        sig = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", self.key],
-            input=self.prev.encode(), capture_output=True, check=True,
-        ).stdout
-        with open(self.path + ".checkpoints", "a", encoding="ascii") as f:
-            f.write(f"{self.n} {self.prev} {base64.b64encode(sig).decode()}\n")
-            f.flush()
-            if self.fsync:
-                os.fsync(f.fileno())
+        line = self.signer.make(self.cp_seq + 1, self.n, self.prev, time.time(), self.cp_prev)
+        self._write(self.cp_path, (line + "\n").encode())
+        self.cp_seq += 1
+        self.cp_prev = checkpoint.line_hash(line)
         self.signed_n = self.n
         self.last_checkpoint = time.time()
+        self._anchor(line)
+
+    def _anchor(self, line: str):
+        """Best-effort copies outside the evidence directory; failures are logged."""
+        if self.mirror:
+            try:
+                self._write(self.mirror, (line + "\n").encode())
+            except OSError as e:
+                log.error("cannot write checkpoint mirror %s: %s", self.mirror, e)
+        if self.use_syslog and syslog is not None:
+            syslog.syslog(syslog.LOG_NOTICE, f"{checkpoint.ANCHOR_TAG} {line}")

@@ -79,7 +79,7 @@ Mirage takes a deception-first approach. Decoy services on dedicated ports have 
                          │                                                            firewalld), escalating TTL   │
                          └─────────────────────────────────────────────────────────────────────────────────────────┘
 
-  Offline:  verify.py (chain + signatures)    scripts/setup_pki.sh · harden.sh · seal.sh
+  Offline:  mirage verify (chain + certificate-bound signatures + anchors)    mirage pki    scripts/
 ```
 
 | Module | Responsibility |
@@ -174,7 +174,14 @@ How the current weights behave, as covered by the unit tests:
 
 **Restart and recovery.** On startup the daemon re-validates the entire existing chain and **refuses to append to a log whose chain is broken**. It takes an exclusive lock (`events.jsonl.lock`) so two processes can't interleave writes. Every record is `fsync`ed by default. If a crash left a torn final line, the daemon terminates it and appends a `vault_recovery` record containing the fragment's SHA-256. `mirage verify` then accepts the fragment as a documented crash artifact (with a warning) instead of reporting tampering. An unreadable line *without* such a marker fails verification.
 
-**Signed checkpoints.** Anyone with write access could recompute a whole hash chain, so every 5 records (and at shutdown) the daemon signs the current chain head with an RSA-2048 key (`openssl dgst -sha256 -sign`). It appends `<record-count> <head-hash> <base64 signature>` to `events.jsonl.checkpoints`. The signing certificate is issued by a local Root CA ([`scripts/setup_pki.sh`](scripts/setup_pki.sh)).
+**Signed checkpoints.** Anyone with write access could recompute a whole hash chain, so the daemon signs the chain head:
+- every `checkpoint_every` records (default 5);
+- within `checkpoint_interval` seconds of any unsigned record (default 30);
+- at shutdown.
+
+Each checkpoint is a JSON line in `events.jsonl.checkpoints` containing a sequence number, the record count, the head hash, a timestamp, the SHA-256 fingerprint of the signing certificate and the hash of the previous checkpoint line. Removing, reordering or forging any checkpoint is therefore detectable. The signing key and certificate come from Mirage's own PKI (`mirage pki`, see below). At startup the daemon refuses to run if the key is readable by group/other, doesn't match its certificate, sits inside the evidence directory, or the certificate is untrusted, revoked or expired.
+
+**External anchors.** Deleting the newest records *together with* their checkpoint can't be detected from the files alone. Set `checkpoint_mirror` (a path on another file system or host) and/or `checkpoint_syslog = true` (journald / remote syslog). Then `mirage verify --anchor <file>` reports any anchored checkpoint missing from the log.
 
 **Verification.** [`verify.py`](src/mirage/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `UNREADABLE record at line N`, `CHECKPOINT N does not match chain`, `MALFORMED checkpoint line N`, `MISSING checkpoints file` or `BAD SIGNATURE at checkpoint N`. It exits non-zero on failure and warns about records written after the last signed checkpoint.
 
@@ -208,7 +215,7 @@ mirage-adaptive-deception-honeypot/
 │   ├── vault.py           # hash-chained, signed evidence log
 │   └── verify.py          # offline integrity auditor
 ├── scripts/
-│   ├── setup_pki.sh       # local Root CA + vault signing key/certificate
+│   ├── setup_pki.sh       # single-host PKI bootstrap (wraps `mirage pki`)
 │   ├── harden.sh          # log directory permissions + append-only files
 │   ├── seal.sh            # encrypt and rotate evidence
 │   └── demo_attack.sh     # controlled recon / brute-force simulation
@@ -239,14 +246,15 @@ git clone https://github.com/Quantumcluse/mirage-adaptive-deception-honeypot.git
 cd mirage-adaptive-deception-honeypot
 sudo python3 -m pip install .     # installs the `mirage` command; no third-party packages
 
-# 1. Create the local PKI (writes keys to /opt/mirage/pki, mode 0700/0600)
+# 1. Create the PKI: CA in /root/mirage-ca (move it off-host afterwards),
+#    signing key/certificate in /etc/mirage/pki (key mode 0400)
 sudo ./scripts/setup_pki.sh
 
 # 2. Create the evidence directory and append-only log files
 sudo ./scripts/harden.sh
 ```
 
-`setup_pki.sh` generates **private keys** (`ca.key`, `mirage.key`). They stay on the host and must never be committed. The repository's `.gitignore` excludes `*.key`, `*.pem`, `*.crt` and similar files.
+`setup_pki.sh` generates **private keys** (`ca.key`, `signing.key`). They must never be committed or copied to verifiers. The repository's `.gitignore` excludes `*.key`, `*.pem`, `*.crt` and similar files.
 
 ## Configuration
 
@@ -255,7 +263,7 @@ Mirage is configured on the command line; it reads no configuration files or env
 | Option | Default | Description |
 |---|---|---|
 | `--log` | `/var/lib/mirage/events.jsonl` | Evidence log; checkpoints go to `<log>.checkpoints` |
-| `--key` | `/opt/mirage/pki/mirage.key` | RSA private key used to sign checkpoints |
+| `--pki-dir` | `/etc/mirage/pki` | Signing key, certificate, CA certificate and CRL; must not be inside the evidence directory |
 | `--backend` | `iptables` | `iptables` or `firewalld` |
 | `--live` | off | Apply real firewall rules; without it, rules are only printed |
 | `--safe` | `127.0.0.1 ::1` | Addresses/CIDRs that are never blocked (still logged and scored). Always include your admin/management IP. |
@@ -290,8 +298,9 @@ Stop the daemon with `Ctrl+C`. In live `iptables` mode it flushes the `MIRAGE` c
 **Verify the evidence log:**
 
 ```bash
-sudo mirage verify                                   # default paths
-mirage verify /path/events.jsonl /path/mirage.pub  # explicit
+sudo mirage verify                                  # default paths, CA from /etc/mirage/pki
+mirage verify /path/events.jsonl --pki-dir /path/to/public-pki --strict \
+    --anchor /mnt/anchor/checkpoints.mirror        # with an external anchor
 ```
 
 **Seal and rotate the evidence** (stop the daemon first, because it keeps the chain head in memory):
@@ -369,8 +378,8 @@ Even redacted, capturing login attempts creates real obligations:
 
 ### Evidence integrity limits
 
-- The signing key and the CA key live on the same host as the log. An attacker with root on that host can sign a forged chain. Keep the public key, and ideally the checkpoints, off-host.
-- Records written after the last checkpoint are not signed until the next one. Truncating that unsigned tail can't be detected by `verify.py`.
+- **Root on the sensor can still sign.** The signing key must be readable by the daemon, so an attacker with root on the sensor can sign a forged continuation. Keep the CA offline, and anchor checkpoints off-host so history before the compromise stays provable.
+- **Unsigned window.** Records are unsigned for at most `checkpoint_interval` seconds or `checkpoint_every` records. Records removed inside that window, together with any later checkpoint, are only detectable with an external anchor. `mirage verify --strict` fails if any record is unsigned.
 - Archives use AES-256-CBC (what `openssl enc` supports), which provides confidentiality but not authentication. `SHA256SUMS` is stored next to the archives, so it isn't an integrity guarantee on its own.
 - `MIRAGE_PASS` is passed in the environment and is visible to privileged processes while `seal.sh` runs.
 
@@ -393,6 +402,6 @@ Planned or suggested improvements, **none of which are implemented yet**:
 
 - Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
 - Add a native `nftables` backend with named sets and per-element timeouts.
-- Ship checkpoints to a remote, write-once store, and keep the CA key offline.
+- Ship checkpoints to a dedicated remote, write-once store (currently: mirror file and syslog).
 - Use authenticated archive encryption (for example `age`, or GPG).
 - Add a configuration file and systemd unit, and run without root using capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN`).

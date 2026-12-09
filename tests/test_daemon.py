@@ -1,5 +1,6 @@
 """Tests for the daemon orchestration using in-memory fakes (no network, no firewall)."""
 import asyncio
+import logging
 import os
 import sys
 import unittest
@@ -9,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from mirage.config import Config  # noqa: E402
 from mirage.daemon import Mirage  # noqa: E402
 from mirage.profiler import Profiler  # noqa: E402
+from mirage.vault import VaultError  # noqa: E402
 
 
 class FakeVault:
@@ -146,6 +148,56 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             app.emit({"type": "syn", "src": "198.51.100.70", "port": i})
         self.assertEqual(app.queue.qsize(), 3)
         self.assertEqual(app.dropped, 7)
+
+
+@unittest.skipUnless(__import__("shutil").which("openssl"), "openssl CLI not available")
+class SigningIdentityStartupTests(unittest.TestCase):
+    """The daemon must refuse to start without a sound signing identity."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        from mirage import pki
+        logging.disable(logging.CRITICAL)
+        cls.root = tempfile.mkdtemp(prefix="mirage-daemon-pki-")
+        cls.ca = os.path.join(cls.root, "ca")
+        pki.init_ca(cls.ca, passphrase=None)
+        cls.pki_dir = os.path.join(cls.root, "pki")
+        pki.issue(cls.ca, cls.pki_dir, "daemon-test")
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+
+        def onerror(func, p, _):
+            os.chmod(p, 0o700)
+            func(p)
+        logging.disable(logging.NOTSET)
+        shutil.rmtree(cls.root, onerror=onerror)
+
+    def _cfg(self, log_dir, pki_dir):
+        return Config(log_file=os.path.join(log_dir, "events.jsonl"), pki_dir=pki_dir,
+                      sensor_mode="off", health_file="", color=False)
+
+    def test_valid_identity_builds_signing_vault(self):
+        logs = os.path.join(self.root, "logs-ok")
+        os.makedirs(logs, exist_ok=True)
+        app = Mirage(self._cfg(logs, self.pki_dir), ips=FakeIPS())
+        try:
+            self.assertEqual(len(app.vault.signer.cert), 64)
+            self.assertIsNotNone(app.cert_not_after)
+        finally:
+            app.vault.close()
+
+    def test_missing_identity_is_refused(self):
+        with self.assertRaises(VaultError):
+            Mirage(self._cfg(self.root, os.path.join(self.root, "no-pki")), ips=FakeIPS())
+
+    def test_key_inside_evidence_directory_is_refused(self):
+        with self.assertRaises(VaultError) as ctx:
+            Mirage(self._cfg(self.pki_dir, self.pki_dir), ips=FakeIPS())
+        self.assertIn("evidence log directory", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

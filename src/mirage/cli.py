@@ -20,7 +20,7 @@ def _cmd_run(args) -> int:
 
     try:
         cfg = load(args.config, {
-            "log_file": args.log_file, "signing_key": args.signing_key,
+            "log_file": args.log_file, "pki_dir": args.pki_dir,
             "backend": args.backend, "live": True if args.live else None,
             "safe": args.safe, "bind": args.bind, "log_level": args.log_level,
             "syn_block_ttl": args.syn_block_ttl,
@@ -43,7 +43,16 @@ def _cmd_run(args) -> int:
 def _cmd_verify(args) -> int:
     from .verify import verify
 
-    res = verify(args.log, args.pubkey)
+    import os
+
+    if args.pubkey:
+        res = verify(args.log, args.pubkey, anchors=args.anchor or (), strict=args.strict)
+    else:
+        ca = args.ca or os.path.join(args.pki_dir, "ca.crt")
+        certs = args.certs or os.path.join(args.pki_dir, "certs")
+        crl = args.crl or os.path.join(args.pki_dir, "crl.pem")
+        res = verify(args.log, ca=ca, certs_dir=certs, crl=crl, anchors=args.anchor or (),
+                     strict=args.strict)
     color = sys.stdout.isatty()
     prefix, end = (("\033[32m" if res.ok else "\033[31m"), "\033[0m") if color else ("", "")
     print(f"{prefix}VERIFY: {res.message}{end} ({res.records} records, "
@@ -228,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the honeypot daemon")
     r.add_argument("-c", "--config", help="INI config file (default: /etc/mirage/mirage.conf if present)")
     r.add_argument("--log", "--log-file", dest="log_file", help="evidence log path")
-    r.add_argument("--key", "--signing-key", dest="signing_key", help="checkpoint signing key")
+    r.add_argument("--pki-dir", help="signing key/certificate directory (default /etc/mirage/pki)")
     r.add_argument("--backend", choices=["iptables", "firewalld"])
     r.add_argument("--live", action="store_true", help="apply real firewall rules")
     r.add_argument("--safe", nargs="*", help="never-block addresses/CIDRs (include your admin IP!)")
@@ -240,7 +249,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("verify", help="verify an evidence log offline")
     v.add_argument("log", nargs="?", default="/var/lib/mirage/events.jsonl")
-    v.add_argument("pubkey", nargs="?", default="/opt/mirage/pki/mirage.pub")
+    v.add_argument("--pki-dir", default="/etc/mirage/pki",
+                   help="where ca.crt, crl.pem and certs/ are found (default /etc/mirage/pki)")
+    v.add_argument("--ca", help="trusted CA certificate (overrides --pki-dir)")
+    v.add_argument("--certs", help="directory of signing certificates named <sha256>.crt")
+    v.add_argument("--crl", help="certificate revocation list")
+    v.add_argument("--pubkey", help="verify with a raw public key instead (legacy logs; "
+                   "skips certificate checks)")
+    v.add_argument("--anchor", action="append", metavar="FILE",
+                   help="checkpoint mirror or exported syslog to compare against (repeatable)")
+    v.add_argument("--strict", action="store_true",
+                   help="fail if any record is not covered by a signed checkpoint")
     v.set_defaults(func=_cmd_verify)
 
     h = sub.add_parser("health", help="check a running daemon's health file "
