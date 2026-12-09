@@ -155,6 +155,14 @@ class Mirage:
         finally:
             if hasattr(self.vault, "close"):
                 self.vault.close()
+            if self.cfg.health_file:  # monitoring must see that the daemon is down
+                report = self.health()
+                report["status"] = "failed"
+                report["problems"] = [self.failure or "daemon stopped"]
+                try:
+                    write_atomic(self.cfg.health_file, report)
+                except OSError as e:
+                    log.warning("cannot write health file: %s", e)
         log.info("Mirage stopped")
 
     # -- health --------------------------------------------------------------
@@ -318,10 +326,4 @@ async def run(cfg) -> int:
         await app.wait()
     finally:
         await app.stop()
-        if cfg.health_file:
-            report = app.health()
-            report["status"] = "failed"
-            report["problems"] = [app.failure or "daemon stopped"]
-            with contextlib.suppress(OSError):
-                write_atomic(cfg.health_file, report)
     return app.exit_code

@@ -73,8 +73,10 @@ async def tool_probe(host, http_port, ssh_port):
     await _session(host, ssh_port, ssh)
 
 
-async def ftp_guessing(host, port, passwords=SYNTHETIC_PASSWORDS, pause=0.3):
+async def ftp_guessing(host, port, passwords=None, pause=0.3):
     """Regular-interval login attempts with synthetic credentials (Hydra-like timing)."""
+    passwords = SYNTHETIC_PASSWORDS if passwords is None else passwords
+
     async def s(r, w):
         await r.readline()
         for pw in passwords:
@@ -153,8 +155,9 @@ async def run_demo(workdir: str | None = None, out=print) -> dict:
     out(f"[6/6] sealed and re-opened authenticated archive {arc}")
 
     decisions = [e for e in events if e["type"] in ("ips_block", "ips_skip")]
-    leaked = [e for e in events if e["type"] == "auth" and any(
-        pw in json.dumps(e) for pw in SYNTHETIC_PASSWORDS)]
+    with open(cfg.log_file) as f:  # whole raw log, not just parsed auth events
+        raw_log = f.read()
+    leaked = [pw for pw in SYNTHETIC_PASSWORDS if pw in raw_log]
     summary = {
         "workdir": workdir, "verified": res.ok, "records": res.records,
         "checkpoints": res.checkpoints, "health": health["status"],
