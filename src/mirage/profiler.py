@@ -12,6 +12,10 @@ class Profile:
         self.times = deque(maxlen=200)
         self.ports, self.pws, self.tools = set(), [], set()
         self.auths = 0
+        # True once the source completed a TCP handshake with a decoy. SYN-only
+        # evidence can be spoofed; a completed handshake cannot be (off-path).
+        self.verified = False
+        self.skip_noted = False
 
 
 class Profiler:
@@ -40,6 +44,8 @@ class Profiler:
         src, p, t = ev["src"], self.p[ev["src"]], ev["type"]
         if t in ("connect", "syn", "auth"):
             p.times.append(time.time())
+        if t in ("connect", "auth", "fingerprint"):
+            p.verified = True
         if t in ("connect", "syn"):
             p.ports.add(ev["port"])
         elif t == "auth":

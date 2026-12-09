@@ -23,15 +23,18 @@ class FakeVault:
 
 
 class FakeIPS:
-    def __init__(self):
-        self.blocked, self.flushed = {}, False
+    def __init__(self, protected=()):
+        self.blocked, self.flushed, self.protected = {}, False, set(protected)
+
+    def protected_reason(self, ip):
+        return "safe-listed" if ip in self.protected else None
 
     def is_blocked(self, ip):
         return ip in self.blocked
 
-    def block(self, ip):
-        self.blocked[ip] = 300
-        return 300
+    def block(self, ip, max_ttl=None):
+        self.blocked[ip] = ttl = min(300, max_ttl or 300)
+        return ttl
 
     def reap(self):
         pass
@@ -40,12 +43,12 @@ class FakeIPS:
         self.flushed = True
 
 
-def make(**kw):
+def make(protected=(), **cfg_kw):
     cfg = Config(bind=["127.0.0.1"], ssh_port=0, ftp_port=0, telnet_port=0, http_port=0,
-                 color=False)
+                 color=False, **cfg_kw)
     # port 0 is only valid for tests: avoid validate()
-    vault, ips = FakeVault(), FakeIPS()
-    app = Mirage(cfg, vault=vault, ips=ips, profiler=Profiler(), sensor=None, **kw)
+    vault, ips = FakeVault(), FakeIPS(protected)
+    app = Mirage(cfg, vault=vault, ips=ips, profiler=Profiler(), sensor=None)
     return app, vault, ips
 
 
@@ -86,6 +89,54 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vault.checkpoints, 1)
         self.assertEqual([r["src"] for r in vault.records], ["192.0.2.42"])
         self.assertTrue(all(t.done() for t in app.tasks))
+
+    def _force_score(self, app, score):
+        real = app.profiler.update
+
+        def update(ev):
+            _, label, f = real(ev)
+            return score, label, f
+        app.profiler.update = update
+
+    async def test_syn_only_source_is_never_blocked_by_default(self):
+        app, vault, ips = make()
+        self._force_score(app, 0.95)
+        for port in range(20, 30):  # e.g. a spoofed SYN sweep "from" a victim address
+            await app.handle({"type": "syn", "src": "198.51.100.50", "port": port})
+        self.assertEqual(ips.blocked, {})
+        skips = [r for r in vault.records if r["type"] == "ips_skip"]
+        self.assertEqual(len(skips), 1)  # recorded once, not per packet
+        self.assertIn("unverified", skips[0]["reason"])
+
+    async def test_handshake_attributes_source_and_allows_block(self):
+        app, vault, ips = make()
+        self._force_score(app, 0.95)
+        await app.handle({"type": "syn", "src": "198.51.100.51", "port": 22})
+        self.assertEqual(ips.blocked, {})
+        await app.handle({"type": "connect", "src": "198.51.100.51", "port": 2121, "svc": "ftp"})
+        self.assertEqual(ips.blocked, {"198.51.100.51": 300})
+        self.assertEqual(vault.records[-1]["attribution"], "handshake")
+
+    async def test_optional_short_block_on_syn_only_evidence(self):
+        app, vault, ips = make(syn_block_ttl=60)
+        self._force_score(app, 0.95)
+        await app.handle({"type": "syn", "src": "198.51.100.52", "port": 22})
+        self.assertEqual(ips.blocked, {"198.51.100.52": 60})
+        self.assertEqual(vault.records[-1]["attribution"], "syn-only")
+
+    async def test_safe_listed_source_is_logged_and_scored_but_not_blocked(self):
+        app, vault, ips = make(protected={"192.0.2.60"})
+        self._force_score(app, 0.95)
+        await app.handle({"type": "connect", "src": "192.0.2.60", "port": 2121, "svc": "ftp"})
+        await app.handle({"type": "connect", "src": "192.0.2.60", "port": 2222, "svc": "ssh"})
+        self.assertEqual(ips.blocked, {})
+        self.assertEqual([r["type"] for r in vault.records], ["connect", "ips_skip", "connect"])
+
+    async def test_ignored_networks_are_dropped_entirely(self):
+        app, vault, ips = make(ignore=["192.0.2.0/28"])
+        await app.handle({"type": "connect", "src": "192.0.2.5", "port": 2121, "svc": "ftp"})
+        self.assertEqual(vault.records, [])
+        self.assertNotIn("192.0.2.5", app.profiler.p)
 
 
 if __name__ == "__main__":

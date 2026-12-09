@@ -23,6 +23,7 @@ def _cmd_run(args) -> int:
             "log_file": args.log_file, "signing_key": args.signing_key,
             "backend": args.backend, "live": True if args.live else None,
             "safe": args.safe, "bind": args.bind, "log_level": args.log_level,
+            "syn_block_ttl": args.syn_block_ttl,
         })
     except ConfigError as e:
         print(f"mirage: configuration error: {e}", file=sys.stderr)
@@ -75,7 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--key", "--signing-key", dest="signing_key", help="checkpoint signing key")
     r.add_argument("--backend", choices=["iptables", "firewalld"])
     r.add_argument("--live", action="store_true", help="apply real firewall rules")
-    r.add_argument("--safe", nargs="*", help="never-block list (include your admin IP!)")
+    r.add_argument("--safe", nargs="*", help="never-block addresses/CIDRs (include your admin IP!)")
+    r.add_argument("--syn-block-ttl", type=int,
+                   help="allow short blocks (seconds) on SYN-only evidence; 0 = never (default)")
     r.add_argument("--bind", nargs="+", help="decoy listen addresses")
     r.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     r.set_defaults(func=_cmd_run)

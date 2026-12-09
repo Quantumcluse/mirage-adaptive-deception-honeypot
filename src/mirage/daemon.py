@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import signal
 import sys
 import time
 
 from .decoys import start_decoys
-from .ips import IPS
+from .ips import IPS, discover_infrastructure, parse_networks
 from .profiler import Profiler
 from .redact import CredentialRedactor, clean
 from .sensor import syn_sensor
@@ -31,7 +32,8 @@ class Mirage:
             cfg.credential_key_file, mode=cfg.credential_mode, hash_users=cfg.hash_usernames)
         self.vault = vault or Vault(cfg.log_file, cfg.signing_key, every=cfg.checkpoint_every,
                                     fsync=cfg.fsync)
-        self.ips = ips or IPS(cfg.backend, cfg.live, cfg.safe)
+        self.ips = ips or self._build_ips(cfg)
+        self.ignore = parse_networks(cfg.ignore)
         self.profiler = profiler or Profiler()
         self.sensor = sensor
         self.color = cfg.color and sys.stderr.isatty()
@@ -39,6 +41,22 @@ class Mirage:
         self.servers: list = []
         self.tasks: list = []
         self._stop: asyncio.Event | None = None
+
+    @staticmethod
+    def _build_ips(cfg):
+        safe = list(cfg.safe)
+        if cfg.protect_infrastructure:
+            infra = discover_infrastructure()
+            if infra:
+                log.info("never blocking gateways/resolvers: %s", " ".join(infra))
+            safe += infra
+        return IPS(cfg.backend, cfg.live, safe, max_blocks=cfg.max_blocks)
+
+    def _ignored(self, src: str) -> bool:
+        if not self.ignore:
+            return False
+        addr = ipaddress.ip_address(src)
+        return any(addr.version == n.version and addr in n for n in self.ignore)
 
     # -- lifecycle -------------------------------------------------------
     async def start(self):
@@ -104,19 +122,40 @@ class Mirage:
 
     async def handle(self, ev: dict):
         src = ev["src"]
-        if src in self.cfg.safe:
+        if self._ignored(src):
             return
         if ev["type"] != "syn":  # keep SYN floods from filling the vault
             await asyncio.to_thread(self.vault.append, ev)
         score, label, _ = self.profiler.update(ev)
         self._print(ev, score, label)
         if score >= self.cfg.block_threshold and not self.ips.is_blocked(src):
-            ttl = await asyncio.to_thread(self.ips.block, src)
-            if ttl:
+            await self._enforce(src, score, label)
+
+    async def _enforce(self, src, score, label):
+        """Block only attributable sources; record why a block was withheld (once)."""
+        prof = self.profiler.p[src]
+        reason = self.ips.protected_reason(src)
+        max_ttl, attribution = None, "handshake"
+        if reason is None and not prof.verified:
+            if self.cfg.syn_block_ttl > 0:
+                max_ttl, attribution = self.cfg.syn_block_ttl, "syn-only"
+            else:
+                reason = "unverified (SYN-only evidence can be spoofed)"
+        if reason is not None:
+            if not prof.skip_noted:
+                prof.skip_noted = True
+                log.info("not blocking %s (score %.2f): %s", src, score, reason)
                 await asyncio.to_thread(self.vault.append, {
-                    "type": "ips_block", "src": src, "ttl": ttl, "label": label,
-                    "score": round(score, 3), "ports_seen": len(self.profiler.p[src].ports)})
-                log.warning("BLOCKED %s for %ss (%s)", src, ttl, label)
+                    "type": "ips_skip", "src": src, "reason": reason, "label": label,
+                    "score": round(score, 3)})
+            return
+        ttl = await asyncio.to_thread(self.ips.block, src, max_ttl)
+        if ttl:
+            await asyncio.to_thread(self.vault.append, {
+                "type": "ips_block", "src": src, "ttl": ttl, "label": label,
+                "score": round(score, 3), "ports_seen": len(prof.ports),
+                "attribution": attribution})
+            log.warning("BLOCKED %s for %ss (%s, %s)", src, ttl, label, attribution)
 
     def _print(self, ev, score, label):
         lvl = ("HI" if score >= self.cfg.block_threshold

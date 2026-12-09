@@ -97,12 +97,13 @@ See [docs/architecture.md](docs/architecture.md) for record formats and a closer
 ## Event processing pipeline
 
 1. **Capture.** Decoy handlers emit `connect`, `auth` (FTP/Telnet credentials) and `fingerprint` (SSH client banner, HTTP `User-Agent` and request line) events. The sensor emits `syn` events for SYN-only packets to non-decoy ports. All events go onto one `asyncio.Queue`.
-2. **Filter.** Events from addresses on the `--safe` list are dropped immediately. They are not logged, scored or blocked.
+2. **Filter.** Events from `ignore` networks (for example your own monitoring probes) are dropped immediately. Safe-listed sources are still logged and scored; they are just never blocked.
 3. **Record first.** Every non-`syn` event is appended to the vault *before* any enforcement decision. SYN events are scored but not logged, so a SYN flood cannot fill the evidence log.
 4. **Score.** The profiler updates the source's state and returns a score (0–1), a label and the feature vector.
 5. **Respond.**
    - The score sets the tarpit delay for the source's next decoy replies.
-   - If `score ≥ 0.70` and the source isn't already blocked, `ips.py` installs a timed block. An `ips_block` record (TTL, label, score, distinct ports seen) is then written to the vault.
+   - If `score ≥ 0.70` and the source isn't already blocked, the **attribution policy** applies. Mirage blocks only sources that completed a TCP handshake with a decoy, which an off-path attacker can't spoof. Then `ips.py` installs a timed block and an `ips_block` record (TTL, label, score, ports seen, attribution) is written to the vault.
+   - If the source is protected or only has SYN evidence, a single `ips_skip` record explains why it wasn't blocked.
 6. **Expire.** Every 5 seconds a reaper task removes expired `iptables` rules. `firewalld` rules expire on their own through `--timeout`.
 7. **Shut down.** On exit the daemon flushes the `MIRAGE` chain (live `iptables` mode) and writes a final signed checkpoint.
 
@@ -148,7 +149,18 @@ How the current weights behave, as covered by the unit tests:
 
 - **Backends:** `iptables` (a dedicated `MIRAGE` chain jumped to from `INPUT`) or `firewalld` (a timed rich rule).
 - **Escalation:** each repeat block of the same source lasts `300 s × 4ⁿ` (5 min, 20 min, 80 min, …), capped at 24 h.
-- **Safety:** dry-run by default; real rules require `--live`. Every address goes through `ipaddress.ip_address()` before use. Commands run as argument lists without a shell, so there is no injection path. Addresses on the `--safe` list are never blocked.
+- **Safety:**
+  - Dry-run by default; real rules require `--live`.
+  - Every address is parsed by `ipaddress` before use, and commands run as argument lists without a shell, so there is no injection path.
+- **Never blocked:**
+  - `safe` networks (addresses or CIDRs)
+  - loopback, link-local, multicast, unspecified and reserved addresses
+  - the host's own default gateways and DNS resolvers, read from `/proc/net/route`, `/proc/net/ipv6_route` and `/etc/resolv.conf` (`protect_infrastructure = true`)
+- **Attribution:** SYN-only evidence never causes a block unless you opt in with `syn_block_ttl` (seconds), and even then the block is capped at that short TTL.
+- **Damage limits:**
+  - `max_blocks` (default 1000) caps simultaneous blocks, so a spoofing flood can't fill the firewall.
+  - A firewall command that fails is logged, and the address is not recorded as blocked.
+- **Rollback:** rules left by a crashed run are flushed at startup. Shutdown removes every rule, the `INPUT` jump and the `MIRAGE` chain (`iptables`), or each rich rule (`firewalld`).
 
 ## Cryptographic logging and verification
 
@@ -246,7 +258,8 @@ Mirage is configured on the command line; it reads no configuration files or env
 | `--key` | `/opt/mirage/pki/mirage.key` | RSA private key used to sign checkpoints |
 | `--backend` | `iptables` | `iptables` or `firewalld` |
 | `--live` | off | Apply real firewall rules; without it, rules are only printed |
-| `--safe` | `127.0.0.1` | Addresses that are never blocked **and are ignored entirely** (not logged or scored). Always include your admin/management IP. |
+| `--safe` | `127.0.0.1 ::1` | Addresses/CIDRs that are never blocked (still logged and scored). Always include your admin/management IP. |
+| `--syn-block-ttl` | `0` | Allow blocks of at most this many seconds on SYN-only (spoofable) evidence; `0` disables them |
 
 These are constants in the source, changed by editing code:
 
@@ -321,7 +334,7 @@ Use an **isolated lab network** (for example two VMs on a host-only network) tha
 3. Watch the score climb, the tarpit engage and the `BLOCKED` decision appear. Then repeat with `--live` to confirm the `DROP` (the script's final `curl` should time out).
 4. Run `mirage verify` and expect `VERIFY: OK`. Then edit one byte of a record and run it again to see tamper detection.
 
-> **Note:** because safe-listed sources are ignored entirely, a loopback-only demonstration with the default `--safe 127.0.0.1` produces no scoring or blocking. Use a second machine, or (on a disposable VM only) remove `127.0.0.1` from the safe list.
+> **Note:** loopback is never blocked, so a loopback-only demonstration shows scoring, tarpitting and `ips_skip` decisions, but not `DROP` rules. To see real blocks, use a second machine.
 
 Never point `demo_attack.sh` at systems you don't own or aren't authorized to test.
 
@@ -345,10 +358,13 @@ Even redacted, capturing login attempts creates real obligations:
 
 ### Enforcement risks
 
-- **Spoofed SYN probes.** The SYN sensor cannot tell a real source from a spoofed one. An adversary could forge a port sweep "from" a gateway, DNS server or partner address and get Mirage to block it. Always safe-list critical infrastructure. Blocking sources that haven't completed a handshake is a known weakness (see [Roadmap](#roadmap)).
+- **Spoofed traffic.** The sensor can't tell a real SYN from a spoofed one, so by default SYN-only sources are never blocked (see the attribution policy above). Residual risks:
+  - An on-path attacker can complete handshakes with a spoofed source address.
+  - A legitimate host that once touched a decoy could later be framed with spoofed SYNs.
+  - Safe-list partners and critical infrastructure explicitly.
 - **Self-lockout.** Always pass your management IP to `--safe`, and start in dry-run.
 - **IPv6 coverage.** Decoys listen dual-stack (`0.0.0.0` and `::`); IPv4-mapped peers are normalized to IPv4. The sensor parses `IP6` lines, and blocks use `ip6tables` or a `family="ipv6"` rich rule. The IPv6 SYN filter reads the TCP flags at a fixed offset, so SYNs carried behind IPv6 extension headers are not seen by the sensor (decoy connections are unaffected).
-- **Rule lifecycle.** `iptables` rules are removed by the running daemon. If the process is killed (`SIGKILL`) or crashes, rules stay until their chain is flushed manually (`iptables -F MIRAGE`). `firewalld` rules expire through `--timeout`, but the daemon does not remove them early on shutdown.
+- **Rule lifecycle.** A clean stop (`SIGTERM`/`SIGINT`) removes every rule, and the next start flushes leftovers. After a `SIGKILL` or crash, `iptables` rules stay in place until Mirage restarts or you flush them manually. `firewalld` rules still expire through `--timeout`.
 - **Exposure.** Decoys listen on `0.0.0.0` and `tcpdump` captures on all interfaces.
 
 ### Evidence integrity limits
@@ -372,7 +388,6 @@ Even redacted, capturing login attempts creates real obligations:
 Planned or suggested improvements, **none of which are implemented yet**:
 
 - Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
-- Use short TTLs for SYN-only evidence and reserve long bans for completed handshakes.
 - Add a native `nftables` backend with named sets and per-element timeouts.
 - Evict idle profiles and bound per-source memory.
 - Add an option to hash or redact captured passwords before logging.

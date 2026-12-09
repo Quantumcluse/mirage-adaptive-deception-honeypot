@@ -43,6 +43,10 @@ class Config:
     backend: str = _section("ips", "iptables")
     live: bool = _section("ips", False)
     safe: list = _section("ips", factory=lambda: ["127.0.0.1", "::1"])
+    ignore: list = _section("ips", factory=list)
+    protect_infrastructure: bool = _section("ips", True)
+    syn_block_ttl: int = _section("ips", 0)
+    max_blocks: int = _section("ips", 1000)
     # [credentials]
     credential_mode: str = _section("credentials", "hmac")
     credential_key_file: str = _section("credentials", "")
@@ -76,6 +80,15 @@ class Config:
             raise ConfigError(f"invalid log_level {self.log_level!r}")
         if self.credential_mode not in ("hmac", "length"):
             raise ConfigError("credential_mode must be 'hmac' or 'length'")
+        from .ips import parse_networks  # local import: avoid a cycle at module load
+
+        for name in ("safe", "ignore"):
+            try:
+                parse_networks(getattr(self, name))
+            except ValueError as e:
+                raise ConfigError(f"invalid address in {name}: {e}") from None
+        if self.syn_block_ttl < 0 or self.max_blocks < 1:
+            raise ConfigError("syn_block_ttl must be >= 0 and max_blocks >= 1")
         if not self.bind:
             raise ConfigError("at least one bind address is required")
         return self

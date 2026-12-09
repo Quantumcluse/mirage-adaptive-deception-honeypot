@@ -5,8 +5,11 @@ even if a test were misconfigured.
 """
 import contextlib
 import io
+import logging
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -98,6 +101,118 @@ class IPSDryRunTests(unittest.TestCase):
             clock[0] += 301
             e.reap()
         self.assertIn("[dry-run] ip6tables -D MIRAGE -s 2001:db8::12 -j DROP", self.out.getvalue())
+
+    def test_protected_address_classes_are_never_blocked(self):
+        e = ips.IPS("iptables", live=False, safe=["10.20.0.0/16", "2001:db8:aa::/48"])
+        cases = {"127.0.0.5": "loopback", "::1": "loopback", "169.254.1.1": "link-local",
+                 "fe80::1": "link-local", "224.0.0.1": "multicast", "ff02::1": "multicast",
+                 "0.0.0.0": "unspecified", "::": "unspecified", "240.0.0.1": "reserved",
+                 "10.20.3.4": "safe-listed", "2001:db8:aa::7": "safe-listed",
+                 "::ffff:10.20.3.4": "safe-listed"}
+        for ip, why in cases.items():
+            with self.subTest(ip=ip):
+                self.assertEqual(e.protected_reason(ip), why)
+                self.assertEqual(e.block(ip), 0)
+        self.assertEqual(e.active, 0)
+        self.assertIsNone(e.protected_reason("10.21.0.1"))
+
+    def test_block_cap_limits_mass_blocking(self):
+        e = ips.IPS("iptables", live=False, max_blocks=3)
+        ttls = [e.block(f"198.51.100.{i}") for i in range(1, 6)]
+        self.assertEqual(ttls, [300, 300, 300, 0, 0])
+        self.assertEqual(e.active, 3)
+
+    def test_max_ttl_caps_block_duration(self):
+        e = ips.IPS("iptables", live=False)
+        self.assertEqual(e.block("198.51.100.20", max_ttl=60), 60)
+
+
+class FakeRunner:
+    """Records commands; returns configured exit codes. Never touches the host."""
+
+    def __init__(self, fail=()):
+        self.calls, self.fail = [], list(fail)
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(" ".join(cmd))
+        rc = 1 if any(f in " ".join(cmd) for f in self.fail) else 0
+        return ips.subprocess.CompletedProcess(cmd, rc, "", "simulated failure" if rc else "")
+
+
+class IPSLiveModeWithFakeRunnerTests(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def test_init_flushes_stale_rules_and_hooks_chain(self):
+        run = FakeRunner(fail=["-C INPUT"])  # jump missing -> inserted
+        ips.IPS("iptables", live=True, runner=run)
+        for tool in ("iptables", "ip6tables"):
+            self.assertIn(f"{tool} -N MIRAGE", run.calls)
+            self.assertIn(f"{tool} -F MIRAGE", run.calls)
+            self.assertIn(f"{tool} -I INPUT 1 -j MIRAGE", run.calls)
+
+    def test_failed_rule_is_not_recorded_as_blocked(self):
+        run = FakeRunner(fail=["-A MIRAGE"])
+        e = ips.IPS("iptables", live=True, runner=run)
+        self.assertEqual(e.block("198.51.100.30"), 0)
+        self.assertFalse(e.is_blocked("198.51.100.30"))
+        self.assertEqual(e.failures, 1)
+        self.assertEqual(e.strikes, {})
+
+    def test_missing_binary_is_handled(self):
+        def boom(cmd, **kw):
+            raise FileNotFoundError(cmd[0])
+        e = ips.IPS("firewalld", live=True, runner=boom)
+        self.assertEqual(e.block("198.51.100.31"), 0)
+
+    def test_shutdown_rolls_back_everything(self):
+        run = FakeRunner()
+        e = ips.IPS("iptables", live=True, runner=run)
+        e.block("198.51.100.32")
+        e.block("2001:db8::32")
+        run.calls.clear()
+        e.flush()
+        for tool in ("iptables", "ip6tables"):
+            self.assertIn(f"{tool} -F MIRAGE", run.calls)
+            self.assertIn(f"{tool} -D INPUT -j MIRAGE", run.calls)
+            self.assertIn(f"{tool} -X MIRAGE", run.calls)
+        self.assertEqual(e.active, 0)
+
+    def test_firewalld_shutdown_removes_rich_rules(self):
+        run = FakeRunner()
+        e = ips.IPS("firewalld", live=True, runner=run)
+        e.block("198.51.100.33")
+        e.flush()
+        self.assertIn('firewall-cmd --remove-rich-rule=rule family="ipv4" '
+                      'source address="198.51.100.33" drop', run.calls)
+
+
+class InfrastructureDiscoveryTests(unittest.TestCase):
+    def test_reads_gateways_and_resolvers(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        route = os.path.join(d, "route")
+        route6 = os.path.join(d, "ipv6_route")
+        resolv = os.path.join(d, "resolv.conf")
+        with open(route, "w") as f:  # default via 192.168.1.1 (little-endian hex 0101A8C0)
+            f.write("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                    "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n"
+                    "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n")
+        with open(route6, "w") as f:  # default via fe80::1 and via 2001:db8::1
+            f.write("00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+                    "fe800000000000000000000000000001 00000400 00000001 00000000 00450003 eth0\n"
+                    "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+                    "20010db8000000000000000000000001 00000400 00000001 00000000 00450003 eth0\n")
+        with open(resolv, "w") as f:
+            f.write("# comment\nnameserver 9.9.9.9\nnameserver 2620:fe::fe\nsearch lan\n")
+        found = ips.discover_infrastructure(route, route6, resolv)
+        self.assertEqual(set(found), {"192.168.1.1", "fe80::1", "2001:db8::1", "9.9.9.9",
+                                      "2620:fe::fe"})
+
+    def test_missing_files_are_ignored(self):
+        self.assertEqual(ips.discover_infrastructure("/nonexistent/a", "/nonexistent/b",
+                                                     "/nonexistent/c"), [])
 
 
 if __name__ == "__main__":
