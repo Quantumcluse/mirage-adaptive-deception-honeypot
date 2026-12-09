@@ -251,8 +251,8 @@ CI ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)) runs the suite
 |---|---|
 | Test suite: 185 tests | Passes locally on Windows with Python 3.12 and 3.14 (3 skips for POSIX-only permission and lock checks) |
 | `mirage demo` end to end | Run successfully on Windows |
-| POSIX permission checks, `fcntl` locks | Covered by tests that run on Linux and macOS only; not run on the development machine |
-| CI workflow on Linux | Defined, but no result is claimed here until it has run |
+| Test suite on Linux (GitHub Actions, Ubuntu) | All 185 tests pass with no skips on Python 3.10 and 3.12, including the POSIX permission and `fcntl` lock tests |
+| `mirage demo` on Linux (CI) | Passes: strict verification OK (20 records, 4 checkpoints), no plaintext passwords in the log |
 | Live `tcpdump` capture, `iptables`/`ip6tables`/`firewalld` changes, `chattr +a`, the systemd unit and its sandboxing, `install.sh`, `firewall_rollback.sh`, `seal.sh` on a real host | **Not yet tested on a real Linux deployment.** Command construction and error handling are unit-tested against fakes; behaviour on a real host must be confirmed with the [safe deployment walkthrough](docs/operations.md#safe-deployment-walkthrough). |
 
 ## Security considerations and limitations
