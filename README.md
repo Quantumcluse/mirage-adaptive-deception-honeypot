@@ -347,7 +347,7 @@ Even redacted, capturing login attempts creates real obligations:
 
 - **Spoofed SYN probes.** The SYN sensor cannot tell a real source from a spoofed one. An adversary could forge a port sweep "from" a gateway, DNS server or partner address and get Mirage to block it. Always safe-list critical infrastructure. Blocking sources that haven't completed a handshake is a known weakness (see [Roadmap](#roadmap)).
 - **Self-lockout.** Always pass your management IP to `--safe`, and start in dry-run.
-- **IPv4 only.** The sensor parser, `iptables` backend and `firewalld` rule only handle IPv4. IPv6 sources are not blocked.
+- **IPv6 coverage.** Decoys listen dual-stack (`0.0.0.0` and `::`); IPv4-mapped peers are normalized to IPv4. The sensor parses `IP6` lines, and blocks use `ip6tables` or a `family="ipv6"` rich rule. The IPv6 SYN filter reads the TCP flags at a fixed offset, so SYNs carried behind IPv6 extension headers are not seen by the sensor (decoy connections are unaffected).
 - **Rule lifecycle.** `iptables` rules are removed by the running daemon. If the process is killed (`SIGKILL`) or crashes, rules stay until their chain is flushed manually (`iptables -F MIRAGE`). `firewalld` rules expire through `--timeout`, but the daemon does not remove them early on shutdown.
 - **Exposure.** Decoys listen on `0.0.0.0` and `tcpdump` captures on all interfaces.
 
@@ -373,7 +373,6 @@ Planned or suggested improvements, **none of which are implemented yet**:
 
 - Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
 - Use short TTLs for SYN-only evidence and reserve long bans for completed handshakes.
-- Add IPv6 support (`ip6tables`/`nftables`, sensor parser).
 - Add a native `nftables` backend with named sets and per-element timeouts.
 - Evict idle profiles and bound per-source memory.
 - Add an option to hash or redact captured passwords before logging.

@@ -21,6 +21,8 @@ class ConfigTests(unittest.TestCase):
         cfg = Config().validate()
         self.assertFalse(cfg.live)
         self.assertEqual(cfg.decoy_ports, {2222: "ssh", 2121: "ftp", 2323: "telnet", 8080: "http"})
+        self.assertEqual(cfg.bind, ["0.0.0.0", "::"])  # dual-stack by default
+        self.assertIn("::1", cfg.safe)
 
     def test_ini_file_and_overrides(self):
         path = self._ini("[decoys]\nbind = 127.0.0.1 ::1\nftp_port = 2100\n"

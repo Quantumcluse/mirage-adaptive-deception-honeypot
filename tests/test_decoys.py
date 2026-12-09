@@ -54,6 +54,37 @@ class DecoyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[1]["fp"], "SSH-2.0-libssh_0.9.6")
         self.assertEqual(self.events[0]["src"], "127.0.0.1")
 
+    async def test_ipv6_loopback_client(self):
+        try:
+            r, w = await self._serve("ssh", host="::1")
+        except OSError:
+            self.skipTest("IPv6 loopback unavailable")
+        await r.readline()
+        w.write(b"SSH-2.0-test\r\n")
+        await w.drain()
+        await r.read()
+        w.close()
+        await self._drain_events()
+        self.assertEqual(self.events[0]["src"], "::1")
+
+    async def test_unavailable_bind_address_is_skipped(self):
+        events = []
+        # 192.0.2.1 (TEST-NET-1) is not assigned to this host -> EADDRNOTAVAIL
+        servers = await decoys.start_decoys(events.append, lambda s: 0, ports={0: "ssh"},
+                                            bind=["192.0.2.1", "127.0.0.1"])
+        try:
+            self.assertEqual(len(servers), 1)
+            self.assertEqual(servers[0].sockets[0].getsockname()[0], "127.0.0.1")
+        finally:
+            for s in servers:
+                s.close()
+                await s.wait_closed()
+
+    async def test_no_usable_bind_address_fails(self):
+        with self.assertRaises(OSError):
+            await decoys.start_decoys(lambda e: None, lambda s: 0, ports={0: "ssh"},
+                                      bind=["192.0.2.1"])
+
     async def test_ftp_redacts_credentials_and_always_rejects(self):
         r, w = await self._serve("ftp")
         self.assertTrue((await r.readline()).startswith(b"220 "))

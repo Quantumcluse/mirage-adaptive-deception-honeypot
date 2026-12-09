@@ -31,7 +31,7 @@ class Config:
     log_level: str = _section("daemon", "INFO")
     color: bool = _section("daemon", True)
     # [decoys]
-    bind: list = _section("decoys", factory=lambda: ["0.0.0.0"])
+    bind: list = _section("decoys", factory=lambda: ["0.0.0.0", "::"])
     ssh_port: int = _section("decoys", 2222)
     ftp_port: int = _section("decoys", 2121)
     telnet_port: int = _section("decoys", 2323)
@@ -42,7 +42,7 @@ class Config:
     # [ips]
     backend: str = _section("ips", "iptables")
     live: bool = _section("ips", False)
-    safe: list = _section("ips", factory=lambda: ["127.0.0.1"])
+    safe: list = _section("ips", factory=lambda: ["127.0.0.1", "::1"])
     # [credentials]
     credential_mode: str = _section("credentials", "hmac")
     credential_key_file: str = _section("credentials", "")

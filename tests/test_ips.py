@@ -73,6 +73,32 @@ class IPSDryRunTests(unittest.TestCase):
         self.assertIn('firewall-cmd --add-rich-rule=rule family="ipv4" source address="192.0.2.14" drop '
                       "--timeout=300", self.out.getvalue())
 
+    def test_ipv6_iptables_uses_ip6tables(self):
+        e = ips.IPS("iptables", live=False)
+        self.assertEqual(e.block("2001:DB8::10"), 300)
+        self.assertTrue(e.is_blocked("2001:db8::10"))
+        self.assertIn("[dry-run] ip6tables -A MIRAGE -s 2001:db8::10 -j DROP", self.out.getvalue())
+
+    def test_ipv6_firewalld_rule_family(self):
+        e = ips.IPS("firewalld", live=False)
+        e.block("2001:db8::11")
+        self.assertIn('rule family="ipv6" source address="2001:db8::11" drop', self.out.getvalue())
+
+    def test_ipv4_mapped_address_blocked_as_ipv4(self):
+        e = ips.IPS("iptables", live=False)
+        e.block("::ffff:192.0.2.15")
+        self.assertTrue(e.is_blocked("192.0.2.15"))
+        self.assertIn("[dry-run] iptables -A MIRAGE -s 192.0.2.15 -j DROP", self.out.getvalue())
+
+    def test_ipv6_expiry_removes_ip6tables_rule(self):
+        e = ips.IPS("iptables", live=False)
+        clock = [1000.0]
+        with mock.patch.object(ips.time, "time", side_effect=lambda: clock[0]):
+            e.block("2001:db8::12")
+            clock[0] += 301
+            e.reap()
+        self.assertIn("[dry-run] ip6tables -D MIRAGE -s 2001:db8::12 -j DROP", self.out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

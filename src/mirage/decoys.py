@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 
+from .netutil import normalize_ip
 from .redact import CredentialRedactor, clean
 
 log = logging.getLogger("mirage.decoys")
@@ -116,7 +118,7 @@ def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = N
         if not peer:
             w.close()
             return
-        src = peer[0]
+        src = normalize_ip(peer[0])  # ::ffff:a.b.c.d -> a.b.c.d, zone ids dropped
         ev(src, "connect")
         try:
             await asyncio.wait_for(session(src, r, w), SESSION_TIMEOUT)
@@ -134,16 +136,40 @@ def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = N
     return handle
 
 
+def address_usable(host: str) -> bool:
+    """True if a socket can be bound to *host* (on an ephemeral port)."""
+    try:
+        infos = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    except socket.gaierror:
+        return False
+    for fam, typ, proto, _, addr in infos:
+        try:
+            with socket.socket(fam, typ, proto) as sock:
+                sock.bind(addr)
+            return True
+        except OSError:
+            continue
+    return False
+
+
 async def start_decoys(emit, delay, ports=None, bind=("0.0.0.0",), redactor=None):
     """Start one listener per (bind address, port). Returns the asyncio servers."""
     servers = []
     try:
         for host in bind:
+            if not address_usable(host):
+                # e.g. IPv6 disabled, or the address is not assigned to this host:
+                # skip it, but never silently skip a port that is merely in use
+                log.warning("bind address %s is not available on this host; skipping", host)
+                continue
             for port, svc in (ports or PORTS).items():
                 servers.append(await asyncio.start_server(
-                    make_handler(port, svc, emit, delay, redactor), host, port, limit=LINE_LIMIT))
-    except OSError:
+                    make_handler(port, svc, emit, delay, redactor), host, port,
+                    limit=LINE_LIMIT))
+    except BaseException:
         for s in servers:
             s.close()
         raise
+    if not servers:
+        raise OSError("no decoy listener could be started")
     return servers
