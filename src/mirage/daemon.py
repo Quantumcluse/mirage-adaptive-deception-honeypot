@@ -11,6 +11,7 @@ import time
 from .decoys import start_decoys
 from .ips import IPS
 from .profiler import Profiler
+from .redact import CredentialRedactor, clean
 from .sensor import syn_sensor
 from .vault import Vault
 
@@ -23,8 +24,11 @@ COLORS = {"LOW": "\033[32m", "MID": "\033[33m", "HI": "\033[31m", "END": "\033[0
 class Mirage:
     """One running instance. Components can be injected for testing."""
 
-    def __init__(self, cfg, *, vault=None, ips=None, profiler=None, sensor=syn_sensor):
+    def __init__(self, cfg, *, vault=None, ips=None, profiler=None, sensor=syn_sensor,
+                 redactor=None):
         self.cfg = cfg
+        self.redactor = redactor or CredentialRedactor.from_file(
+            cfg.credential_key_file, mode=cfg.credential_mode, hash_users=cfg.hash_usernames)
         self.vault = vault or Vault(cfg.log_file, cfg.signing_key, every=cfg.checkpoint_every)
         self.ips = ips or IPS(cfg.backend, cfg.live, cfg.safe)
         self.profiler = profiler or Profiler()
@@ -41,7 +45,8 @@ class Mirage:
         self._stop = asyncio.Event()
         ports = self.cfg.decoy_ports
         self.servers = await start_decoys(self.queue.put_nowait, self.profiler.tarpit_delay,
-                                          ports=ports, bind=self.cfg.bind)
+                                          ports=ports, bind=self.cfg.bind,
+                                          redactor=self.redactor)
         if self.sensor is not None:
             self.tasks.append(asyncio.create_task(self.sensor(self.queue.put_nowait, set(ports)),
                                                   name="sensor"))
@@ -111,9 +116,13 @@ class Mirage:
     def _print(self, ev, score, label):
         lvl = ("HI" if score >= self.cfg.block_threshold
                else "MID" if score >= self.cfg.tarpit_threshold else "LOW")
-        detail = f'{ev["user"]}/{ev["pw"]}' if ev["type"] == "auth" else ev.get("fp", ev.get("port"))
+        if ev["type"] == "auth":
+            user = ev.get("user", "#" + ev.get("user_fp", "?"))
+            detail = f'{user} pw#{ev.get("pw_fp", "-")}'
+        else:
+            detail = ev.get("fp", ev.get("port"))
         line = (f'[{time.strftime("%H:%M:%S")}] {ev["src"]:<15} {ev["type"]:<11} '
-                f'{str(detail)[:24]:<24} score={score:.2f} {label}')
+                f'{clean(detail, 32):<32} score={score:.2f} {label}')
         if self.color:
             line = f"{COLORS[lvl]}{line}{COLORS['END']}"
         event_log.info(line)

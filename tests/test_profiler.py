@@ -37,7 +37,7 @@ class ProfilerTests(unittest.TestCase):
             for i in range(10):
                 score, label, f = self.prof.update(
                     {"type": "auth", "src": "10.0.0.7", "port": 2121, "user": "testuser",
-                     "pw": f"synthetic-{i}"})
+                     "pw_fp": f"fp-{i}"})
                 clock[0] += 0.5
         self.assertEqual(label, "BRUTE_FORCE")
         self.assertAlmostEqual(f["regular"], 1.0)
@@ -83,12 +83,12 @@ class ProfilerTests(unittest.TestCase):
     def test_password_variety_feature(self):
         src = "10.0.0.10"
         for pw in ("a", "a", "b", "c"):
-            _, _, f = self.prof.update({"type": "auth", "src": src, "port": 2323, "user": "u", "pw": pw})
+            _, _, f = self.prof.update({"type": "auth", "src": src, "port": 2323, "user": "u", "pw_fp": pw})
         self.assertAlmostEqual(f["variety"], 3 / 4)
 
     def test_sources_are_profiled_independently(self):
         for i in range(10):
-            self.prof.update({"type": "auth", "src": "10.0.0.11", "port": 2121, "user": "u", "pw": str(i)})
+            self.prof.update({"type": "auth", "src": "10.0.0.11", "port": 2121, "user": "u", "pw_fp": str(i)})
         score, label, _ = self.prof.update({"type": "connect", "src": "10.0.0.12", "port": 2121})
         self.assertEqual(label, "LOW_SIGNAL")
         self.assertLess(score, 0.35)

@@ -327,9 +327,16 @@ Never point `demo_attack.sh` at systems you don't own or aren't authorized to te
 
 ### Captured credentials
 
-The FTP and Telnet decoys record **every submitted username and password in clear text**. They appear in the evidence log (`events.jsonl`) and on the console. This is how the honeypot works, but it creates real obligations:
+Submitted passwords are **never stored or printed in clear text**. The decoy handler replaces each password with `pw_len` and `pw_fp`, a keyed HMAC-SHA256 fingerprint truncated to 64 bits. Fingerprints show whether passwords repeat, which feeds the profiler's `variety` feature, but they can't be reversed without the key. Set `[credentials] mode = length` to drop fingerprints entirely, or `hash_usernames = true` to fingerprint usernames too.
+
+By default the fingerprint key is random for each run. Create a persistent key with `mirage credential-key /etc/mirage/credential.key` (mode `0600`) and set `key_file`, so fingerprints can be compared across restarts. Protect that key: anyone holding both the key and the logs can test password guesses against the fingerprints.
+
+Usernames are kept by default (sanitized and truncated), because they are useful intelligence. Every attacker-supplied string (usernames, SSH banners, HTTP headers) has control characters escaped, so it can't inject terminal escape sequences into the operator's console.
+
+Even redacted, capturing login attempts creates real obligations:
 
 - People mistype real credentials into the wrong host, and attackers replay credentials leaked from elsewhere. A decoy reachable by real users or the internet may capture **genuine secrets belonging to third parties**.
+- Usernames, and passwords accidentally typed into a username prompt, are still recorded unless `hash_usernames = true`.
 - Use only **controlled, synthetic test credentials** in demonstrations and testing.
 - Treat the log as sensitive data. `harden.sh` makes it owner-only (`0700` directory, `0600` files); limit retention, seal it with `seal.sh`, and never commit or share raw logs. This repository's `.gitignore` excludes `*.jsonl`, checkpoints, archives and captures.
 - Check the legal and privacy requirements (consent, monitoring notices, data protection) that apply where you deploy it.

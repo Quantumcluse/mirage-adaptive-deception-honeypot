@@ -44,7 +44,8 @@ class Profiler:
             p.ports.add(ev["port"])
         elif t == "auth":
             p.auths += 1
-            p.pws.append(ev["pw"])
+            if ev.get("pw_fp"):  # keyed fingerprint; plaintext is never available
+                p.pws.append(ev["pw_fp"])
         elif t == "fingerprint":
             fp = ev["fp"].lower()
             p.tools |= {k for k in TOOLS if k in fp}

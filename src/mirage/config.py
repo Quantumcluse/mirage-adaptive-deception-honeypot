@@ -43,6 +43,10 @@ class Config:
     backend: str = _section("ips", "iptables")
     live: bool = _section("ips", False)
     safe: list = _section("ips", factory=lambda: ["127.0.0.1"])
+    # [credentials]
+    credential_mode: str = _section("credentials", "hmac")
+    credential_key_file: str = _section("credentials", "")
+    hash_usernames: bool = _section("credentials", False)
     # [vault]
     log_file: str = _section("vault", "/var/lib/mirage/events.jsonl")
     signing_key: str = _section("vault", "/opt/mirage/pki/mirage.key")
@@ -69,6 +73,8 @@ class Config:
             raise ConfigError("checkpoint_every must be >= 1")
         if self.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR"):
             raise ConfigError(f"invalid log_level {self.log_level!r}")
+        if self.credential_mode not in ("hmac", "length"):
+            raise ConfigError("credential_mode must be 'hmac' or 'length'")
         if not self.bind:
             raise ConfigError("at least one bind address is required")
         return self

@@ -45,6 +45,18 @@ def _cmd_verify(args) -> int:
     return 0 if ok else 1
 
 
+def _cmd_credential_key(args) -> int:
+    from .redact import CredentialRedactor
+
+    try:
+        CredentialRedactor.generate_key_file(args.path)
+    except FileExistsError:
+        print(f"mirage: {args.path} already exists; refusing to overwrite", file=sys.stderr)
+        return 1
+    print(f"wrote credential fingerprint key to {args.path} (mode 0600)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="mirage", description=__doc__)
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -65,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("log", nargs="?", default="/var/lib/mirage/events.jsonl")
     v.add_argument("pubkey", nargs="?", default="/opt/mirage/pki/mirage.pub")
     v.set_defaults(func=_cmd_verify)
+
+    k = sub.add_parser("credential-key", help="create a persistent credential fingerprint key")
+    k.add_argument("path")
+    k.set_defaults(func=_cmd_credential_key)
     return ap
 
 

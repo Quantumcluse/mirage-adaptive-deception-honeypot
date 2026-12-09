@@ -52,12 +52,17 @@ def make(**kw):
 class DaemonTests(unittest.IsolatedAsyncioTestCase):
     async def test_events_are_logged_before_blocking(self):
         app, vault, ips = make()
-        app.queue = asyncio.Queue()
-        for i in range(10):
-            await app.handle({"type": "auth", "src": "192.0.2.40", "port": 2121, "svc": "ftp",
-                              "user": "u", "pw": f"p{i}"})
-        app.profiler.last["192.0.2.40"] = 0.99
-        app.cfg.block_threshold = 0.5
+        scores = iter([0.2, 0.9])  # deterministic: below, then above the block threshold
+        real_update = app.profiler.update
+
+        def update(ev):
+            _, label, f = real_update(ev)
+            return next(scores), "BRUTE_FORCE", f
+
+        app.profiler.update = update
+        await app.handle({"type": "auth", "src": "192.0.2.40", "port": 2121, "svc": "ftp",
+                          "user": "u", "pw_fp": "p0"})
+        self.assertEqual(ips.blocked, {})
         await app.handle({"type": "connect", "src": "192.0.2.40", "port": 2121, "svc": "ftp"})
         self.assertIn("192.0.2.40", ips.blocked)
         types = [r["type"] for r in vault.records]
