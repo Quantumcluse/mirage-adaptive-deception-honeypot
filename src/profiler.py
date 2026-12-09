@@ -1,0 +1,69 @@
+import math, statistics, time
+from collections import defaultdict, deque
+
+# hand-initialised weights; tune on test traffic or learn from labelled sessions
+W = {"rate": 1.6, "ports": 2.0, "auth": 1.8, "regular": 0.9, "tool": 2.0, "variety": 0.5}
+BIAS = -2.8
+TOOLS = ("libssh", "nmap", "nikto", "sqlmap", "hydra", "masscan", "python-requests")
+
+
+class Profile:
+    def __init__(self):
+        self.times = deque(maxlen=200)
+        self.ports, self.pws, self.tools = set(), [], set()
+        self.auths = 0
+
+
+class Profiler:
+    def __init__(self):
+        self.p = defaultdict(Profile)
+        self.last = {}
+
+    @staticmethod
+    def features(p):
+        now = time.time()
+        recent = sum(1 for t in p.times if now - t <= 10)
+        ts = list(p.times)[-10:]
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        # automated clients have regular timing: the lower the CV, the higher the feature
+        cv = statistics.pstdev(gaps) / (statistics.mean(gaps) + 1e-9) if len(gaps) >= 5 else 1
+        return {
+            "rate": min(recent / 15, 1),
+            "ports": min(len(p.ports) / 10, 1),
+            "auth": min(p.auths / 10, 1),
+            "regular": max(0, 1 - cv),
+            "tool": 1.0 if p.tools else 0.0,
+            "variety": len(set(p.pws)) / len(p.pws) if len(p.pws) >= 3 else 0,
+        }
+
+    def update(self, ev):
+        src, p, t = ev["src"], self.p[ev["src"]], ev["type"]
+        if t in ("connect", "syn", "auth"):
+            p.times.append(time.time())
+        if t in ("connect", "syn"):
+            p.ports.add(ev["port"])
+        elif t == "auth":
+            p.auths += 1
+            p.pws.append(ev["pw"])
+        elif t == "fingerprint":
+            fp = ev["fp"].lower()
+            p.tools |= {k for k in TOOLS if k in fp}
+        f = self.features(p)
+        z = BIAS + sum(W[k] * v for k, v in f.items())
+        score = 1 / (1 + math.exp(-z))
+        self.last[src] = score
+        return score, self.label(f), f
+
+    @staticmethod
+    def label(f):
+        if f["auth"] >= 0.3:
+            return "BRUTE_FORCE"
+        if f["ports"] >= 0.5:
+            return "PORT_SCAN"
+        if f["tool"]:
+            return "TOOL_PROBE"
+        return "LOW_SIGNAL"
+
+    def tarpit_delay(self, src):
+        # the higher the score, the slower the response
+        return round(self.last.get(src, 0) * 2.5, 1)

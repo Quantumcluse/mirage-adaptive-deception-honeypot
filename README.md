@@ -1,0 +1,374 @@
+# Project Mirage
+
+**Adaptive Deception Honeypot & Attacker Profiler**
+
+An adaptive network deception and intrusion prevention system featuring decoy services, behavioral attacker profiling, adaptive tarpitting, and cryptographic forensic logging.
+
+Mirage is a single asynchronous Python daemon for Linux. It exposes decoy network services that have no legitimate users, so any connection to them is suspicious by definition. It watches for SYN probes against the rest of the host and builds a behavioral profile for every source address. Sources that look increasingly hostile get slower and slower responses. Once a source crosses a threshold, a timed firewall `DROP` rule blocks it. Every application-level event is written to a SHA-256 hash-chained log whose chain head is periodically signed with an RSA key, so the evidence can be checked offline for tampering.
+
+> [!WARNING]
+> Mirage is a research/defensive tool. Deploy it only on hosts and networks you own or are explicitly authorized to monitor. The decoys **capture the usernames and passwords that clients submit**. Use only controlled, synthetic test credentials, and read [Security considerations](#security-considerations-and-limitations) before running it anywhere real traffic can reach.
+
+---
+
+## Contents
+
+- [Problem statement](#problem-statement)
+- [Key features](#key-features)
+- [System architecture](#system-architecture)
+- [Event processing pipeline](#event-processing-pipeline)
+- [Behavioral threat profiling](#behavioral-threat-profiling)
+- [Adaptive deception and intrusion prevention](#adaptive-deception-and-intrusion-prevention)
+- [Cryptographic logging and verification](#cryptographic-logging-and-verification)
+- [Technology stack](#technology-stack)
+- [Project structure](#project-structure)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Running Mirage](#running-mirage)
+- [Safe testing and demonstration](#safe-testing-and-demonstration)
+- [Security considerations and limitations](#security-considerations-and-limitations)
+- [Roadmap](#roadmap)
+
+---
+
+## Problem statement
+
+Host-based intrusion prevention is usually tuned on production ports with static thresholds or signatures. That creates two problems:
+
+1. **False positives.** Legitimate clients that retry, reconnect or burst can trip a static rate limit.
+2. **Little attacker insight.** A packet is dropped, and the defender learns nothing about *what* the source was trying to do.
+
+Mirage takes a deception-first approach. Decoy services on dedicated ports have no legitimate users, which gives a high-signal source of hostile behavior. Mirage scores sources across several behavioral dimensions instead of reacting to a single packet, responds in proportion to the score (slowing a source down before blocking it), and keeps a tamper-evident record of what happened.
+
+## Key features
+
+| Capability | Implementation | Status |
+|---|---|---|
+| Decoy services | SSH (2222), FTP (2121), Telnet (2323) and HTTP (8080) emulations on `asyncio` sockets. They send static text only and never execute client input. | Implemented |
+| Credential and fingerprint capture | FTP and Telnet login attempts, SSH client identification strings, HTTP request line and `User-Agent` | Implemented |
+| Passive SYN sensor | `tcpdump` BPF filter for inbound SYN-only packets on non-decoy ports | Implemented |
+| Behavioral profiler | Per-source, six-feature logistic scoring model with attack classification | Implemented (hand-tuned weights) |
+| Adaptive tarpit | Every decoy reply is delayed by `2.5 s × the source's latest score` | Implemented |
+| Intrusion prevention | Timed `DROP` rules via an `iptables` `MIRAGE` chain or `firewalld` rich rules, with escalating ban times for repeat offenders | Implemented; **dry-run by default** |
+| Safety controls | IP address validation, no-shell `subprocess` calls, admin safe-list, explicit `--live` opt-in | Implemented |
+| Tamper-evident log | SHA-256 hash-chained JSONL plus RSA-SHA256 signed checkpoints | Implemented |
+| Offline verifier | `verify.py` checks chain continuity, record integrity and checkpoint signatures | Implemented |
+| Local PKI | A local Root CA issues the X.509 certificate for the vault signing key | Implemented (script) |
+| Log hardening and sealing | `chattr +a` append-only files, owner-only permissions, AES-256 encrypted archives (`openssl enc`, PBKDF2) | Implemented (scripts) |
+
+## System architecture
+
+```
+                         ┌─────────────────────────────── mirage.py (asyncio daemon) ───────────────────────────────┐
+  Remote source          │                                                                                         │
+ ───────────────┐        │   decoys.py  SSH :2222  FTP :2121  Telnet :2323  HTTP :8080 ──┐                         │
+  TCP connect   ├───────►│     ▲  tarpit delay = 2.5 s × score                          │ connect / auth /        │
+                │        │     │                                                        │ fingerprint events      │
+  SYN probes to │        │   sensor.py  tcpdump (inbound SYN, non-decoy ports) ─────────┤ syn events              │
+  other ports   ├───────►│                                                              ▼                         │
+ ───────────────┘        │                                                       asyncio.Queue                    │
+                         │                                                              │                         │
+                         │                  ┌───────────────────────────────────────────┤                         │
+                         │                  ▼                                           ▼                         │
+                         │   vault.py  hash-chained JSONL          profiler.py  per-source features → score       │
+                         │   + RSA-signed checkpoints              → label (BRUTE_FORCE / PORT_SCAN / …)          │
+                         │   (non-SYN events, ips_block events)                         │                         │
+                         │                  ▲                                           │ score ≥ 0.70            │
+                         │                  └──────────── ips_block record ◄── ips.py  timed DROP (iptables /      │
+                         │                                                            firewalld), escalating TTL   │
+                         └─────────────────────────────────────────────────────────────────────────────────────────┘
+
+  Offline:  verify.py (chain + signatures)    scripts/setup_pki.sh · harden.sh · seal.sh
+```
+
+| Module | Responsibility |
+|---|---|
+| [`src/mirage.py`](src/mirage.py) | Entry point and orchestrator: CLI, event loop, scoring thresholds, console output, block decisions |
+| [`src/decoys.py`](src/decoys.py) | Decoy protocol handlers and listener start-up |
+| [`src/sensor.py`](src/sensor.py) | `tcpdump` subprocess and output parser for SYN-only probes |
+| [`src/profiler.py`](src/profiler.py) | Per-source behavioral state, feature extraction, logistic scoring, labels, tarpit delay |
+| [`src/ips.py`](src/ips.py) | Firewall enforcement with dry-run, safe-list, escalation and expiry |
+| [`src/vault.py`](src/vault.py) | Append-only hash chain and periodic OpenSSL signatures |
+| [`src/verify.py`](src/verify.py) | Standalone integrity and signature auditor |
+
+See [docs/architecture.md](docs/architecture.md) for record formats and a closer look at each component.
+
+## Event processing pipeline
+
+1. **Capture.** Decoy handlers emit `connect`, `auth` (FTP/Telnet credentials) and `fingerprint` (SSH client banner, HTTP `User-Agent` and request line) events. The sensor emits `syn` events for SYN-only packets to non-decoy ports. All events go onto one `asyncio.Queue`.
+2. **Filter.** Events from addresses on the `--safe` list are dropped immediately. They are not logged, scored or blocked.
+3. **Record first.** Every non-`syn` event is appended to the vault *before* any enforcement decision. SYN events are scored but not logged, so a SYN flood cannot fill the evidence log.
+4. **Score.** The profiler updates the source's state and returns a score (0–1), a label and the feature vector.
+5. **Respond.**
+   - The score sets the tarpit delay for the source's next decoy replies.
+   - If `score ≥ 0.70` and the source isn't already blocked, `ips.py` installs a timed block. An `ips_block` record (TTL, label, score, distinct ports seen) is then written to the vault.
+6. **Expire.** Every 5 seconds a reaper task removes expired `iptables` rules. `firewalld` rules expire on their own through `--timeout`.
+7. **Shut down.** On exit the daemon flushes the `MIRAGE` chain (live `iptables` mode) and writes a final signed checkpoint.
+
+Console output is colour-coded by score: green below 0.35, yellow from 0.35 to 0.70, and red at 0.70 or above.
+
+## Behavioral threat profiling
+
+[`profiler.py`](src/profiler.py) keeps a per-source profile: the last 200 event timestamps, the distinct ports contacted, the submitted passwords, detected tool signatures and the authentication count. It computes six features in [0, 1]:
+
+| Feature | Signal | Weight |
+|---|---|---|
+| `rate` | Events from the source in the last 10 s, ÷ 15, capped at 1 | 1.6 |
+| `ports` | Distinct ports contacted (decoys + SYN sensor), ÷ 10, capped at 1 | 2.0 |
+| `auth` | Credential submissions, ÷ 10, capped at 1 | 1.8 |
+| `regular` | `1 − CV` of the last 10 inter-arrival gaps (needs ≥ 5 gaps). Machines are metronomic; people are not. | 0.9 |
+| `tool` | 1 if the SSH banner or HTTP fingerprint contains `libssh`, `nmap`, `nikto`, `sqlmap`, `hydra`, `masscan` or `python-requests` | 2.0 |
+| `variety` | Unique passwords ÷ attempts (needs ≥ 3 attempts), a dictionary-attack signature | 0.5 |
+
+The threat score is a logistic function of these features:
+
+```
+score = σ(−2.8 + Σ wᵢ · xᵢ)
+```
+
+The label is chosen by priority: `BRUTE_FORCE` (`auth ≥ 0.3`), then `PORT_SCAN` (`ports ≥ 0.5`), then `TOOL_PROBE`, then `LOW_SIGNAL`.
+
+How the current weights behave, as covered by the unit tests:
+
+- A single connection scores about 0.06 (`LOW_SIGNAL`).
+- Ten credential attempts at a regular interval exceed 0.70 and are blocked as `BRUTE_FORCE`.
+- A fast sweep over ≥ 10 ports at a regular interval exceeds 0.70 and is blocked as `PORT_SCAN`.
+- Volume and port count alone reach only σ(0.8) ≈ 0.69, just under the block threshold. In practice, blocking therefore also depends on timing regularity, a tool signature or credential activity.
+
+> The weights are **hand-initialized heuristics**, not a trained model. They should be calibrated on labelled traffic before any real deployment (see [Roadmap](#roadmap)).
+
+## Adaptive deception and intrusion prevention
+
+**Tarpitting.** Before sending its banner, and after each failed FTP/Telnet login, a decoy sleeps for `round(2.5 × score, 1)` seconds, using the source's most recent score. Benign sources see almost no delay. Automated tools slow down to as much as about 2.5 s per exchange, which wastes the attacker's time while more evidence accumulates.
+
+**Decoy realism and safety.** The banners imitate old, attractive targets (`OpenSSH_5.3`, `ProFTPD 1.3.3c`, Ubuntu 10.04 Telnet, a "Router Admin" web page). Every login fails. No input is ever interpreted, executed or used to build a file path. Idle connections close after 15 s.
+
+**Intrusion prevention** ([`ips.py`](src/ips.py)):
+
+- **Backends:** `iptables` (a dedicated `MIRAGE` chain jumped to from `INPUT`) or `firewalld` (a timed rich rule).
+- **Escalation:** each repeat block of the same source lasts `300 s × 4ⁿ` (5 min, 20 min, 80 min, …), capped at 24 h.
+- **Safety:** dry-run by default; real rules require `--live`. Every address goes through `ipaddress.ip_address()` before use. Commands run as argument lists without a shell, so there is no injection path. Addresses on the `--safe` list are never blocked.
+
+## Cryptographic logging and verification
+
+**Hash chain.** Each record in `events.jsonl` is written as:
+
+```json
+{"event": {...}, "hash": "<sha256>", "prev": "<previous record hash>", "ts": 1700000000.123}
+```
+
+`hash` is the SHA-256 of the canonical (sorted-key) JSON of `{ts, prev, event}`. The first record links to a genesis value of 64 zeros. Changing, inserting or deleting any record breaks every later link. After a restart, the daemon continues the existing chain.
+
+**Signed checkpoints.** Anyone with write access could recompute a whole hash chain, so every 5 records (and at shutdown) the daemon signs the current chain head with an RSA-2048 key (`openssl dgst -sha256 -sign`). It appends `<record-count> <head-hash> <base64 signature>` to `events.jsonl.checkpoints`. The signing certificate is issued by a local Root CA ([`scripts/setup_pki.sh`](scripts/setup_pki.sh)).
+
+**Verification.** [`verify.py`](src/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `CHECKPOINT N does not match chain` or `BAD SIGNATURE at checkpoint N`, and exits non-zero on failure.
+
+**Hardening and sealing.**
+
+- [`scripts/harden.sh`](scripts/harden.sh) creates `/var/lib/mirage` with mode `0700` and owner-only log files, and makes the log files append-only with `chattr +a`.
+- [`scripts/seal.sh`](scripts/seal.sh) rotates the evidence. It compresses the log and checkpoints and encrypts them with `openssl enc -aes-256-cbc -pbkdf2 -salt` into `archive/`. It records SHA-256 sums, then truncates the live files and re-applies `+a`.
+
+## Technology stack
+
+- **Python ≥ 3.9**, standard library only (`asyncio`, `subprocess`, `hashlib`, `ipaddress`, `statistics`, `json`, `argparse`)
+- **OpenSSL** for RSA signing and verification, the X.509 PKI and AES-256 archive encryption
+- **tcpdump / BPF** for passive SYN capture
+- **Netfilter** through `iptables`, or **firewalld**, for enforcement
+- **e2fsprogs** (`chattr`, `lsattr`) for append-only logs
+- **Bash** for the operational scripts
+- **unittest** for the test suite (no third-party test dependencies)
+
+## Project structure
+
+```
+mirage-adaptive-deception-honeypot/
+├── src/
+│   ├── mirage.py          # daemon entry point / orchestrator
+│   ├── decoys.py          # SSH, FTP, Telnet, HTTP decoy handlers
+│   ├── sensor.py          # tcpdump-based SYN sensor
+│   ├── profiler.py        # behavioral scoring model
+│   ├── ips.py             # firewall enforcement (iptables / firewalld)
+│   ├── vault.py           # hash-chained, signed evidence log
+│   └── verify.py          # offline integrity auditor
+├── scripts/
+│   ├── setup_pki.sh       # local Root CA + vault signing key/certificate
+│   ├── harden.sh          # log directory permissions + append-only files
+│   ├── seal.sh            # encrypt and rotate evidence
+│   └── demo_attack.sh     # controlled recon / brute-force simulation
+├── tests/                 # unit and loopback-only integration tests
+├── docs/
+│   └── architecture.md    # component and data-format reference
+├── requirements.txt       # no third-party deps; lists system tools
+├── .gitignore
+└── .gitattributes
+```
+
+## Prerequisites
+
+- A **Linux** host. The sensor, IPS and hardening scripts rely on Linux-only tools. Fedora is the reference platform.
+- Python ≥ 3.9
+- `openssl`, `tcpdump`, `iptables` (or `firewalld`) and `e2fsprogs`
+- Root privileges. `tcpdump` needs raw capture, the default paths are under `/var/lib` and `/opt`, and `--live` changes firewall rules.
+- For demonstrations: a **separate, isolated** test machine with `nmap`, `hydra` and `curl`
+
+## Installation
+
+```bash
+# Fedora / RHEL (use apt equivalents on Debian/Ubuntu)
+sudo dnf install -y python3 openssl tcpdump iptables-nft e2fsprogs
+
+git clone https://github.com/Quantumcluse/mirage-adaptive-deception-honeypot.git
+cd mirage-adaptive-deception-honeypot
+chmod +x scripts/*.sh src/mirage.py src/verify.py
+
+# No pip install is needed; requirements.txt documents that there are no third-party packages.
+
+# 1. Create the local PKI (writes keys to /opt/mirage/pki, mode 0700/0600)
+sudo ./scripts/setup_pki.sh
+
+# 2. Create the evidence directory and append-only log files
+sudo ./scripts/harden.sh
+```
+
+`setup_pki.sh` generates **private keys** (`ca.key`, `mirage.key`). They stay on the host and must never be committed. The repository's `.gitignore` excludes `*.key`, `*.pem`, `*.crt` and similar files.
+
+## Configuration
+
+Mirage is configured on the command line; it reads no configuration files or environment variables.
+
+| Option | Default | Description |
+|---|---|---|
+| `--log` | `/var/lib/mirage/events.jsonl` | Evidence log; checkpoints go to `<log>.checkpoints` |
+| `--key` | `/opt/mirage/pki/mirage.key` | RSA private key used to sign checkpoints |
+| `--backend` | `iptables` | `iptables` or `firewalld` |
+| `--live` | off | Apply real firewall rules; without it, rules are only printed |
+| `--safe` | `127.0.0.1` | Addresses that are never blocked **and are ignored entirely** (not logged or scored). Always include your admin/management IP. |
+
+These are constants in the source, changed by editing code:
+
+- Decoy ports and banners: `PORTS` and `BANNERS` in `decoys.py`
+- Thresholds: `TARPIT = 0.35` (display only) and `BLOCK = 0.70` in `mirage.py`
+- Feature weights, bias and tool signatures: `W`, `BIAS` and `TOOLS` in `profiler.py`
+- Checkpoint interval: `Vault(every=5)`
+- Ban schedule: `300 × 4ⁿ`, capped at `86400` s, in `ips.py`
+
+`seal.sh` reads the archive passphrase from the `MIRAGE_PASS` environment variable. Set it in the shell session that runs the script; don't store it in a file. For that reason no `.env` file is used or provided.
+
+## Running Mirage
+
+```bash
+# Dry-run (recommended first): decoys, sensor, profiling and logging are active,
+# firewall commands are printed but NOT executed
+sudo python3 src/mirage.py --safe <your-admin-ip>
+
+# Live enforcement
+sudo python3 src/mirage.py --live --safe <your-admin-ip>
+
+# firewalld hosts
+sudo python3 src/mirage.py --live --backend firewalld --safe <your-admin-ip>
+```
+
+Stop the daemon with `Ctrl+C`. In live `iptables` mode it flushes the `MIRAGE` chain, and it always writes a final signed checkpoint.
+
+**Verify the evidence log:**
+
+```bash
+sudo python3 src/verify.py                                   # default paths
+python3 src/verify.py /path/events.jsonl /path/mirage.pub    # explicit
+```
+
+**Seal and rotate the evidence** (stop the daemon first, because it keeps the chain head in memory):
+
+```bash
+read -rs MIRAGE_PASS && export MIRAGE_PASS
+sudo -E ./scripts/seal.sh
+unset MIRAGE_PASS
+# decrypt later:
+openssl enc -d -aes-256-cbc -pbkdf2 -in archive/mirage-<date>.tgz.enc | tar xzf -
+```
+
+## Safe testing and demonstration
+
+### Automated tests (no privileges, no network exposure)
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite covers the following. It never starts `tcpdump`, never changes firewall rules and binds only to `127.0.0.1` on ephemeral ports.
+
+- **Profiler:** feature maths, labels, threshold behaviour and per-source isolation, using a controlled clock
+- **IPS:** dry-run commands for both backends, the safe-list, IP validation and rejection of injection strings, escalation and cap, expiry. `subprocess.run` is patched so that it fails if called.
+- **Vault + verifier:** chain structure, checkpoints, detection of modified, deleted and fully-recomputed records, wrong-key rejection and restart continuity. This uses a throwaway RSA key in a temporary directory, so the `openssl` CLI is required.
+- **Decoys:** the protocol exchange for all four services, using synthetic credentials only
+- **Sensor:** the `tcpdump` output parser
+
+### Controlled end-to-end demonstration
+
+Use an **isolated lab network** (for example two VMs on a host-only network) that you own:
+
+1. On the Mirage VM, start in dry-run first: `sudo python3 src/mirage.py --safe <admin-ip>`.
+2. On a separate test VM, run:
+   ```bash
+   ./scripts/demo_attack.sh <mirage-vm-ip> brute   # Hydra against the FTP decoy, synthetic wordlist
+   ./scripts/demo_attack.sh <mirage-vm-ip> recon   # nmap SYN sweep + service detection
+   ```
+   `demo_attack.sh` writes a small, well-known password list to `/tmp/mirage_pw.txt` and uses the username `admin`. These are synthetic values; never substitute real credentials.
+3. Watch the score climb, the tarpit engage and the `BLOCKED` decision appear. Then repeat with `--live` to confirm the `DROP` (the script's final `curl` should time out).
+4. Run `verify.py` and expect `VERIFY: OK`. Then edit one byte of a record and run it again to see tamper detection.
+
+> **Note:** because safe-listed sources are ignored entirely, a loopback-only demonstration with the default `--safe 127.0.0.1` produces no scoring or blocking. Use a second machine, or (on a disposable VM only) remove `127.0.0.1` from the safe list.
+
+Never point `demo_attack.sh` at systems you don't own or aren't authorized to test.
+
+## Security considerations and limitations
+
+### Captured credentials
+
+The FTP and Telnet decoys record **every submitted username and password in clear text**. They appear in the evidence log (`events.jsonl`) and on the console. This is how the honeypot works, but it creates real obligations:
+
+- People mistype real credentials into the wrong host, and attackers replay credentials leaked from elsewhere. A decoy reachable by real users or the internet may capture **genuine secrets belonging to third parties**.
+- Use only **controlled, synthetic test credentials** in demonstrations and testing.
+- Treat the log as sensitive data. `harden.sh` makes it owner-only (`0700` directory, `0600` files); limit retention, seal it with `seal.sh`, and never commit or share raw logs. This repository's `.gitignore` excludes `*.jsonl`, checkpoints, archives and captures.
+- Check the legal and privacy requirements (consent, monitoring notices, data protection) that apply where you deploy it.
+
+### Enforcement risks
+
+- **Spoofed SYN probes.** The SYN sensor cannot tell a real source from a spoofed one. An adversary could forge a port sweep "from" a gateway, DNS server or partner address and get Mirage to block it. Always safe-list critical infrastructure. Blocking sources that haven't completed a handshake is a known weakness (see [Roadmap](#roadmap)).
+- **Self-lockout.** Always pass your management IP to `--safe`, and start in dry-run.
+- **IPv4 only.** The sensor parser, `iptables` backend and `firewalld` rule only handle IPv4. IPv6 sources are not blocked.
+- **Rule lifecycle.** `iptables` rules are removed by the running daemon. If the process is killed (`SIGKILL`) or crashes, rules stay until their chain is flushed manually (`iptables -F MIRAGE`). `firewalld` rules expire through `--timeout`, but the daemon does not remove them early on shutdown.
+- **Exposure.** Decoys listen on `0.0.0.0` and `tcpdump` captures on all interfaces.
+
+### Evidence integrity limits
+
+- The signing key and the CA key live on the same host as the log. An attacker with root on that host can sign a forged chain. Keep the public key, and ideally the checkpoints, off-host.
+- Records written after the last checkpoint are not signed until the next one. Truncating that unsigned tail can't be detected by `verify.py`.
+- `verify.py` requires the `.checkpoints` file to exist.
+- Archives use AES-256-CBC (what `openssl enc` supports), which provides confidentiality but not authentication. `SHA256SUMS` is stored next to the archives, so it isn't an integrity guarantee on its own.
+- `MIRAGE_PASS` is passed in the environment and is visible to privileged processes while `seal.sh` runs.
+
+### Operational limits
+
+- **Hand-tuned model.** Weights are heuristic and untrained. There is no measured false-positive or false-negative rate.
+- **Unbounded state.** Per-source profiles are never evicted, and password lists grow without limit. A large number of distinct sources could exhaust memory.
+- **Silent sensor failure.** If `tcpdump` is missing or fails to start, the sensor task ends and the daemon keeps running without SYN detection.
+- **Fatal checkpoint errors.** If the signing key is missing or unreadable, the first checkpoint raises an exception and stops the daemon.
+- **Shallow decoys.** These are low-interaction emulations. A careful attacker can fingerprint them (for example, the SSH decoy never completes key exchange).
+- **Platform coverage.** The automated tests run on any OS with Python and OpenSSL. The live daemon, sensor and firewall integration are Linux-only and are **not** covered by the automated tests.
+
+## Roadmap
+
+Planned or suggested improvements, **none of which are implemented yet**:
+
+- Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
+- Use short TTLs for SYN-only evidence and reserve long bans for completed handshakes.
+- Add IPv6 support (`ip6tables`/`nftables`, sensor parser).
+- Add a native `nftables` backend with named sets and per-element timeouts.
+- Evict idle profiles and bound per-source memory.
+- Add an option to hash or redact captured passwords before logging.
+- Ship checkpoints to a remote, write-once store, and keep the CA key offline.
+- Use authenticated archive encryption (for example `age`, or GPG).
+- Add a configuration file and systemd unit, and run without root using capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN`).
+- Monitor sensor health and fail loudly on startup errors.
