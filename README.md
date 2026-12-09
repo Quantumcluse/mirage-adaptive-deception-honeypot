@@ -158,11 +158,13 @@ How the current weights behave, as covered by the unit tests:
 {"event": {...}, "hash": "<sha256>", "prev": "<previous record hash>", "ts": 1700000000.123}
 ```
 
-`hash` is the SHA-256 of the canonical (sorted-key) JSON of `{ts, prev, event}`. The first record links to a genesis value of 64 zeros. Changing, inserting or deleting any record breaks every later link. After a restart, the daemon continues the existing chain.
+`hash` is the SHA-256 of the canonical (sorted-key) JSON of `{ts, prev, event}`. The first record links to a genesis value of 64 zeros. Changing, inserting or deleting any record breaks every later link.
+
+**Restart and recovery.** On startup the daemon re-validates the entire existing chain and **refuses to append to a log whose chain is broken**. It takes an exclusive lock (`events.jsonl.lock`) so two processes can't interleave writes. Every record is `fsync`ed by default. If a crash left a torn final line, the daemon terminates it and appends a `vault_recovery` record containing the fragment's SHA-256. `mirage verify` then accepts the fragment as a documented crash artifact (with a warning) instead of reporting tampering. An unreadable line *without* such a marker fails verification.
 
 **Signed checkpoints.** Anyone with write access could recompute a whole hash chain, so every 5 records (and at shutdown) the daemon signs the current chain head with an RSA-2048 key (`openssl dgst -sha256 -sign`). It appends `<record-count> <head-hash> <base64 signature>` to `events.jsonl.checkpoints`. The signing certificate is issued by a local Root CA ([`scripts/setup_pki.sh`](scripts/setup_pki.sh)).
 
-**Verification.** [`verify.py`](src/mirage/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `CHECKPOINT N does not match chain` or `BAD SIGNATURE at checkpoint N`, and exits non-zero on failure.
+**Verification.** [`verify.py`](src/mirage/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `UNREADABLE record at line N`, `CHECKPOINT N does not match chain`, `MALFORMED checkpoint line N`, `MISSING checkpoints file` or `BAD SIGNATURE at checkpoint N`. It exits non-zero on failure and warns about records written after the last signed checkpoint.
 
 **Hardening and sealing.**
 
@@ -353,7 +355,6 @@ Even redacted, capturing login attempts creates real obligations:
 
 - The signing key and the CA key live on the same host as the log. An attacker with root on that host can sign a forged chain. Keep the public key, and ideally the checkpoints, off-host.
 - Records written after the last checkpoint are not signed until the next one. Truncating that unsigned tail can't be detected by `verify.py`.
-- `verify.py` requires the `.checkpoints` file to exist.
 - Archives use AES-256-CBC (what `openssl enc` supports), which provides confidentiality but not authentication. `SHA256SUMS` is stored next to the archives, so it isn't an integrity guarantee on its own.
 - `MIRAGE_PASS` is passed in the environment and is visible to privileged processes while `seal.sh` runs.
 

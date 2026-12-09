@@ -51,6 +51,7 @@ class Config:
     log_file: str = _section("vault", "/var/lib/mirage/events.jsonl")
     signing_key: str = _section("vault", "/opt/mirage/pki/mirage.key")
     checkpoint_every: int = _section("vault", 5)
+    fsync: bool = _section("vault", True)
 
     @property
     def decoy_ports(self) -> dict:

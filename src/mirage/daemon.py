@@ -29,7 +29,8 @@ class Mirage:
         self.cfg = cfg
         self.redactor = redactor or CredentialRedactor.from_file(
             cfg.credential_key_file, mode=cfg.credential_mode, hash_users=cfg.hash_usernames)
-        self.vault = vault or Vault(cfg.log_file, cfg.signing_key, every=cfg.checkpoint_every)
+        self.vault = vault or Vault(cfg.log_file, cfg.signing_key, every=cfg.checkpoint_every,
+                                    fsync=cfg.fsync)
         self.ips = ips or IPS(cfg.backend, cfg.live, cfg.safe)
         self.profiler = profiler or Profiler()
         self.sensor = sensor
@@ -78,7 +79,11 @@ class Mirage:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await asyncio.to_thread(self.ips.flush)
-        await asyncio.to_thread(self.vault.checkpoint)
+        try:
+            await asyncio.to_thread(self.vault.checkpoint)
+        finally:
+            if hasattr(self.vault, "close"):
+                self.vault.close()
         log.info("Mirage stopped")
 
     # -- event processing ------------------------------------------------

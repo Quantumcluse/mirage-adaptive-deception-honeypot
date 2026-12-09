@@ -28,21 +28,28 @@ def _cmd_run(args) -> int:
         print(f"mirage: configuration error: {e}", file=sys.stderr)
         return 2
     _setup_logging(cfg.log_level)
+    from .vault import VaultError
+
     try:
         return asyncio.run(run(cfg))
     except KeyboardInterrupt:  # Windows / no signal handlers
         return 0
+    except VaultError as e:
+        logging.getLogger("mirage").error("evidence vault: %s", e)
+        return 1
 
 
 def _cmd_verify(args) -> int:
     from .verify import verify
 
     res = verify(args.log, args.pubkey)
-    ok = res == "OK"
     color = sys.stdout.isatty()
-    prefix, end = (("\033[32m" if ok else "\033[31m"), "\033[0m") if color else ("", "")
-    print(f"{prefix}VERIFY: {res}{end}")
-    return 0 if ok else 1
+    prefix, end = (("\033[32m" if res.ok else "\033[31m"), "\033[0m") if color else ("", "")
+    print(f"{prefix}VERIFY: {res.message}{end} ({res.records} records, "
+          f"{res.checkpoints} signed checkpoints)")
+    for w in res.warnings:
+        print(f"WARNING: {w}")
+    return 0 if res.ok else 1
 
 
 def _cmd_credential_key(args) -> int:
