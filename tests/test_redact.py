@@ -22,7 +22,7 @@ class CleanTests(unittest.TestCase):
     def test_truncates(self):
         out = clean("x" * 500, 10)
         self.assertEqual(len(out), 10)
-        self.assertTrue(out.endswith("…"))
+        self.assertTrue(out.endswith("..."))
 
     def test_non_string(self):
         self.assertEqual(clean(2121), "2121")

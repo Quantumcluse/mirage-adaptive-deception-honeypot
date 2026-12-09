@@ -1,0 +1,73 @@
+# Project Mirage configuration (INI). Copy to /etc/mirage/mirage.conf.
+# Every key is optional; the values shown are the built-in defaults unless
+# marked "example". Unknown keys are rejected at startup.
+
+[daemon]
+log_level = INFO
+color = true
+# JSON status file read by `mirage health` (systemd creates /run/mirage)
+health_file = /run/mirage/health.json
+health_interval = 10
+
+[decoys]
+# Dual-stack by default; unavailable addresses (e.g. IPv6 disabled) are skipped.
+bind = 0.0.0.0 ::
+ssh_port = 2222
+ftp_port = 2121
+telnet_port = 2323
+http_port = 8080
+
+[sensor]
+# auto: run tcpdump, degrade (and retry) if it fails
+# required: stop the daemon if tcpdump cannot run
+# off: no SYN sensor
+mode = auto
+interface = any
+
+[profiler]
+tarpit_threshold = 0.35
+block_threshold = 0.70
+
+[ips]
+backend = iptables
+# Keep false until you have run in dry-run mode and reviewed the decisions.
+live = false
+# Never blocked (still logged). ALWAYS add your management/admin addresses.
+# example: safe = 127.0.0.1 ::1 192.0.2.10 10.0.0.0/24
+safe = 127.0.0.1 ::1
+# Dropped entirely (not logged), e.g. your own monitoring probes. example: 192.0.2.50
+ignore =
+# Never block this host's default gateways and DNS resolvers.
+protect_infrastructure = true
+# Seconds; >0 allows short blocks on SYN-only (spoofable) evidence. 0 = never.
+syn_block_ttl = 0
+max_blocks = 1000
+
+[credentials]
+# hmac: keyed fingerprint + length; length: length only. Plaintext is never stored.
+mode = hmac
+# Persistent key (create with `mirage credential-key /etc/mirage/credential.key`);
+# empty = new random key each run (fingerprints comparable within one run only).
+key_file =
+hash_usernames = false
+
+[limits]
+max_sources = 10000
+profile_idle_ttl = 3600
+queue_size = 10000
+max_sessions = 256
+max_sessions_per_source = 16
+
+[vault]
+log_file = /var/lib/mirage/events.jsonl
+# Signing key/certificate directory; must NOT be inside the evidence directory.
+pki_dir = /etc/mirage/pki
+checkpoint_every = 5
+checkpoint_interval = 30
+# External anchors for truncation detection (strongly recommended):
+# a path on another file system / host, and/or the system journal.
+# example: checkpoint_mirror = /var/lib/mirage-anchor/checkpoints.mirror
+checkpoint_mirror =
+checkpoint_syslog = true
+cert_warn_days = 30
+fsync = true

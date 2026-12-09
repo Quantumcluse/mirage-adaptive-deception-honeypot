@@ -1,0 +1,62 @@
+# systemd unit for Project Mirage. Install with scripts/install.sh, or copy to
+# /etc/systemd/system/mirage.service and run `systemctl daemon-reload`.
+#
+# Mirage runs as root because tcpdump needs raw capture and iptables needs
+# netfilter access, but the process is confined: only the capabilities it uses
+# remain, the file system is read-only except the evidence/anchor directories,
+# and CAP_LINUX_IMMUTABLE is withheld so the daemon itself cannot remove the
+# append-only attribute from its evidence files.
+
+[Unit]
+Description=Project Mirage adaptive deception honeypot
+Documentation=file:///usr/share/doc/mirage/README.md
+After=network-online.target firewalld.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/mirage pki check --pki-dir /etc/mirage/pki --log-dir /var/lib/mirage
+ExecStart=/usr/local/bin/mirage run --config /etc/mirage/mirage.conf
+# SIGTERM triggers a graceful stop: listeners closed, queue drained, firewall
+# rules removed, final signed checkpoint written.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+RuntimeDirectory=mirage
+RuntimeDirectoryMode=0750
+UMask=0077
+
+# --- capabilities ---------------------------------------------------------
+# NET_ADMIN/NET_RAW: iptables/ip6tables and tcpdump; SETUID/SETGID: tcpdump
+# drops to its own user after opening the capture; NET_BIND_SERVICE only
+# matters if you configure decoy ports below 1024.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+
+# --- file system ----------------------------------------------------------
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mirage
+# Add your checkpoint_mirror directory here, e.g.:
+# ReadWritePaths=/var/lib/mirage-anchor
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# iptables may need to load xt_* kernel modules on first use; if your kernel
+# has them built in or preloaded, you can additionally set ProtectKernelModules=yes.
+
+# --- misc hardening -------------------------------------------------------
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

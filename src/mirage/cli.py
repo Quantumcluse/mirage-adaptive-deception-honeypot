@@ -174,6 +174,27 @@ def _cmd_archive(args) -> int:
     return 0
 
 
+def _cmd_demo(args) -> int:
+    from .demo import main_demo
+
+    _setup_logging("INFO")
+    return main_demo(keep=args.keep)
+
+
+def _cmd_lab_traffic(args) -> int:
+    from .demo import check_target, lab_client
+
+    try:
+        check_target(args.target, allow_private=args.i_own_this_lab)
+    except ValueError as e:
+        print(f"mirage: {e}", file=sys.stderr)
+        return 2
+    ports = {"ssh": args.ssh_port, "ftp": args.ftp_port, "http": args.http_port}
+    asyncio.run(lab_client(args.target, ports, args.i_own_this_lab))
+    print("synthetic traffic sent")
+    return 0
+
+
 def _cmd_credential_key(args) -> int:
     from .redact import CredentialRedactor
 
@@ -311,6 +332,20 @@ def build_parser() -> argparse.ArgumentParser:
         if cmd == "open":
             s.add_argument("--out", required=True, help="new or empty output directory")
     a.set_defaults(func=_cmd_archive)
+
+    d = sub.add_parser("demo", help="run a complete, unprivileged localhost demonstration")
+    d.add_argument("--keep", action="store_true", help="keep the temporary demo directory")
+    d.set_defaults(func=_cmd_demo)
+
+    t = sub.add_parser("lab-traffic", help="send synthetic attack-like traffic to a Mirage "
+                       "host you own (loopback, or private ranges with --i-own-this-lab)")
+    t.add_argument("target")
+    t.add_argument("--i-own-this-lab", action="store_true",
+                   help="allow private (RFC 1918 / ULA) targets in an isolated lab")
+    t.add_argument("--ssh-port", type=int, default=2222)
+    t.add_argument("--ftp-port", type=int, default=2121)
+    t.add_argument("--http-port", type=int, default=8080)
+    t.set_defaults(func=_cmd_lab_traffic)
 
     k = sub.add_parser("credential-key", help="create a persistent credential fingerprint key")
     k.add_argument("path")

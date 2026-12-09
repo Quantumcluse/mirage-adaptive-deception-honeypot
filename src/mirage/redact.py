@@ -36,7 +36,7 @@ def clean(value, limit: int = MAX_FIELD) -> str:
         else:
             out.append(f"\\u{ord(c):04x}")
     s = "".join(out)
-    return s if len(s) <= limit else s[: limit - 1] + "…"
+    return s if len(s) <= limit else s[: limit - 3] + "..."
 
 
 class CredentialRedactor:

@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 
 DEFAULT_CONFIG_PATH = "/etc/mirage/mirage.conf"
 
+# Shorter names accepted inside their section, e.g. "[sensor] mode".
+ALIASES = {("sensor", "mode"): "sensor_mode", ("credentials", "mode"): "credential_mode",
+           ("credentials", "key_file"): "credential_key_file"}
+
 
 class ConfigError(ValueError):
     """Raised for invalid configuration values."""
@@ -153,6 +157,7 @@ def load(path: str | None = None, overrides: dict | None = None) -> Config:
             raise ConfigError(f"cannot read config file {path}")
         for section in parser.sections():
             for key, raw in parser.items(section):
+                key = ALIASES.get((section, key), key)
                 f = fields.get(key)
                 if f is None or f.metadata.get("section") != section:
                     raise ConfigError(f"unknown option [{section}] {key}")
