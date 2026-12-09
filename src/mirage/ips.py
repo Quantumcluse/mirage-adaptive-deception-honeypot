@@ -20,6 +20,7 @@ import ipaddress
 import logging
 import subprocess
 import time
+from collections import OrderedDict
 
 from .netutil import parse_ip
 
@@ -28,6 +29,8 @@ log = logging.getLogger("mirage.ips")
 IPTABLES = {4: "iptables", 6: "ip6tables"}
 CHAIN = "MIRAGE"
 BASE_TTL, MAX_TTL = 300, 86400
+STRIKE_MEMORY = 7 * 86400   # repeat-offender history is forgotten after a quiet week
+MAX_STRIKE_RECORDS = 10000
 
 
 def parse_networks(values) -> list:
@@ -96,7 +99,8 @@ class IPS:
         self.backend, self.live, self.max_blocks = backend, live, max_blocks
         self.safe = parse_networks(safe)
         self.runner = runner
-        self.until, self.strikes = {}, {}
+        self.until = {}
+        self.strikes: OrderedDict = OrderedDict()  # ip -> (count, last block time)
         self.failures = 0
         self._cap_warned = False
         if live and backend == "iptables":
@@ -164,7 +168,10 @@ class IPS:
                 log.warning("block limit (%d) reached; further blocks suppressed", self.max_blocks)
                 self._cap_warned = True
             return 0
-        n = self.strikes.get(ip, 0)
+        now = time.time()
+        n, last = self.strikes.get(ip, (0, 0.0))
+        if now - last > STRIKE_MEMORY:
+            n = 0
         ttl = min(BASE_TTL * 4 ** n, MAX_TTL)
         if max_ttl is not None:
             ttl = min(ttl, max_ttl)
@@ -176,8 +183,11 @@ class IPS:
         if rc != 0:
             self.failures += 1
             return 0
-        self.strikes[ip] = n + 1
-        self.until[ip] = time.time() + ttl
+        self.strikes[ip] = (n + 1, now)
+        self.strikes.move_to_end(ip)
+        while len(self.strikes) > MAX_STRIKE_RECORDS:
+            self.strikes.popitem(last=False)
+        self.until[ip] = now + ttl
         return ttl
 
     @staticmethod

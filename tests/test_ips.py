@@ -215,5 +215,33 @@ class InfrastructureDiscoveryTests(unittest.TestCase):
                                                      "/nonexistent/c"), [])
 
 
+
+class StrikeHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.out = io.StringIO()
+        r = contextlib.redirect_stdout(self.out)
+        r.__enter__()
+        self.addCleanup(r.__exit__, None, None, None)
+
+    def test_strikes_decay_after_quiet_period(self):
+        e = ips.IPS("iptables", live=False)
+        clock = [1000.0]
+        with mock.patch.object(ips.time, "time", side_effect=lambda: clock[0]):
+            self.assertEqual(e.block("198.51.100.40"), 300)
+            clock[0] += 301
+            e.reap()
+            self.assertEqual(e.block("198.51.100.40"), 1200)  # repeat offender
+            clock[0] += ips.STRIKE_MEMORY + 1201
+            e.reap()
+            self.assertEqual(e.block("198.51.100.40"), 300)  # history forgotten
+
+    def test_strike_records_are_bounded(self):
+        e = ips.IPS("iptables", live=False, max_blocks=10**6)
+        with mock.patch.object(ips, "MAX_STRIKE_RECORDS", 5):
+            for i in range(20):
+                e.block(f"198.51.100.{i + 1}")
+        self.assertEqual(len(e.strikes), 5)
+        self.assertIn("198.51.100.20", e.strikes)
+
 if __name__ == "__main__":
     unittest.main()

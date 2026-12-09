@@ -139,5 +139,13 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("192.0.2.5", app.profiler.p)
 
 
+    async def test_queue_overflow_drops_and_counts_instead_of_growing(self):
+        app, vault, ips = make(queue_size=3)
+        app.queue = asyncio.Queue(maxsize=app.cfg.queue_size)
+        for i in range(10):
+            app.emit({"type": "syn", "src": "198.51.100.70", "port": i})
+        self.assertEqual(app.queue.qsize(), 3)
+        self.assertEqual(app.dropped, 7)
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,32 @@ MAX_COMMANDS = 50        # FTP commands / Telnet login attempts per session
 MAX_HEADERS = 50         # HTTP request header lines
 
 
+class SessionLimiter:
+    """Caps concurrent decoy sessions, overall and per source address."""
+
+    def __init__(self, total: int = 256, per_source: int = 16):
+        self.total, self.per_source = total, per_source
+        self.active: dict = {}
+        self.count = 0
+        self.rejected = 0
+
+    def acquire(self, src) -> bool:
+        if self.count >= self.total or self.active.get(src, 0) >= self.per_source:
+            self.rejected += 1
+            return False
+        self.count += 1
+        self.active[src] = self.active.get(src, 0) + 1
+        return True
+
+    def release(self, src):
+        self.count -= 1
+        n = self.active[src] - 1
+        if n:
+            self.active[src] = n
+        else:
+            del self.active[src]
+
+
 class SessionEnd(Exception):
     """Raised internally to end a session early."""
 
@@ -42,8 +68,10 @@ async def readline(r, timeout=READ_TIMEOUT):
     return raw.decode(errors="replace").strip() if raw else None
 
 
-def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = None):
+def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = None,
+                 limiter: SessionLimiter | None = None):
     redactor = redactor or CredentialRedactor()
+    limiter = limiter or SessionLimiter()
 
     def ev(src, typ, **kw):
         emit({"type": typ, "src": src, "port": port, "svc": svc, **kw})
@@ -120,6 +148,9 @@ def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = N
             return
         src = normalize_ip(peer[0])  # ::ffff:a.b.c.d -> a.b.c.d, zone ids dropped
         ev(src, "connect")
+        if not limiter.acquire(src):  # over the session limit: record, then hang up
+            w.close()
+            return
         try:
             await asyncio.wait_for(session(src, r, w), SESSION_TIMEOUT)
         except (asyncio.TimeoutError, ConnectionError, SessionEnd):
@@ -127,6 +158,7 @@ def make_handler(port, svc, emit, delay, redactor: CredentialRedactor | None = N
         except Exception:  # never let one session take the service down
             log.exception("%s decoy: unexpected error in session from %s", svc, src)
         finally:  # no shell or command execution: static text replies only
+            limiter.release(src)
             w.close()
             try:
                 await w.wait_closed()
@@ -152,9 +184,11 @@ def address_usable(host: str) -> bool:
     return False
 
 
-async def start_decoys(emit, delay, ports=None, bind=("0.0.0.0",), redactor=None):
+async def start_decoys(emit, delay, ports=None, bind=("0.0.0.0",), redactor=None,
+                       limiter=None):
     """Start one listener per (bind address, port). Returns the asyncio servers."""
     servers = []
+    limiter = limiter or SessionLimiter()
     try:
         for host in bind:
             if not address_usable(host):
@@ -164,7 +198,7 @@ async def start_decoys(emit, delay, ports=None, bind=("0.0.0.0",), redactor=None
                 continue
             for port, svc in (ports or PORTS).items():
                 servers.append(await asyncio.start_server(
-                    make_handler(port, svc, emit, delay, redactor), host, port,
+                    make_handler(port, svc, emit, delay, redactor, limiter), host, port,
                     limit=LINE_LIMIT))
     except BaseException:
         for s in servers:

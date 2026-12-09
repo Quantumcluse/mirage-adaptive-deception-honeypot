@@ -175,5 +175,36 @@ class DecoyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["type"] for e in self.events], ["connect"])
 
 
+    async def test_per_source_session_limit(self):
+        self.events = []
+        limiter = decoys.SessionLimiter(total=10, per_source=1)
+        server = await asyncio.start_server(
+            make_handler(9999, "ftp", self.events.append, lambda s: 0, None, limiter),
+            "127.0.0.1", 0, limit=LINE_LIMIT)
+        self.addAsyncCleanup(self._close, server)
+        port = server.sockets[0].getsockname()[1]
+        r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+        self.assertTrue((await r1.readline()).startswith(b"220 "))
+        r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+        self.assertEqual(await r2.read(), b"")  # second concurrent session refused
+        w2.close()
+        self.assertEqual(limiter.rejected, 1)
+        w1.write(b"QUIT\r\n")
+        await w1.drain()
+        await r1.read()
+        w1.close()
+        await self._drain_events()
+        self.assertEqual([e["type"] for e in self.events], ["connect", "connect"])
+        self.assertEqual(limiter.count, 0)
+        self.assertEqual(limiter.active, {})
+
+    def test_limiter_total_cap(self):
+        lim = decoys.SessionLimiter(total=2, per_source=5)
+        self.assertTrue(lim.acquire("a"))
+        self.assertTrue(lim.acquire("b"))
+        self.assertFalse(lim.acquire("c"))
+        lim.release("a")
+        self.assertTrue(lim.acquire("c"))
+
 if __name__ == "__main__":
     unittest.main()

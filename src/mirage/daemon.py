@@ -9,7 +9,7 @@ import signal
 import sys
 import time
 
-from .decoys import start_decoys
+from .decoys import SessionLimiter, start_decoys
 from .ips import IPS, discover_infrastructure, parse_networks
 from .profiler import Profiler
 from .redact import CredentialRedactor, clean
@@ -34,7 +34,10 @@ class Mirage:
                                     fsync=cfg.fsync)
         self.ips = ips or self._build_ips(cfg)
         self.ignore = parse_networks(cfg.ignore)
-        self.profiler = profiler or Profiler()
+        self.profiler = profiler or Profiler(cfg.max_sources, cfg.profile_idle_ttl)
+        self.limiter = SessionLimiter(cfg.max_sessions, cfg.max_sessions_per_source)
+        self.dropped = 0
+        self._drop_logged = 0.0
         self.sensor = sensor
         self.color = cfg.color and sys.stderr.isatty()
         self.queue: asyncio.Queue | None = None
@@ -60,19 +63,30 @@ class Mirage:
 
     # -- lifecycle -------------------------------------------------------
     async def start(self):
-        self.queue = asyncio.Queue()
+        self.queue = asyncio.Queue(maxsize=self.cfg.queue_size)
         self._stop = asyncio.Event()
         ports = self.cfg.decoy_ports
-        self.servers = await start_decoys(self.queue.put_nowait, self.profiler.tarpit_delay,
+        self.servers = await start_decoys(self.emit, self.profiler.tarpit_delay,
                                           ports=ports, bind=self.cfg.bind,
-                                          redactor=self.redactor)
+                                          redactor=self.redactor, limiter=self.limiter)
         if self.sensor is not None:
-            self.tasks.append(asyncio.create_task(self.sensor(self.queue.put_nowait, set(ports)),
+            self.tasks.append(asyncio.create_task(self.sensor(self.emit, set(ports)),
                                                   name="sensor"))
         self.tasks.append(asyncio.create_task(self._reaper(), name="reaper"))
         self.tasks.append(asyncio.create_task(self._consume(), name="consumer"))
         log.info("Mirage up | decoys %s on %s | mode=%s", sorted(ports), " ".join(self.cfg.bind),
                  "LIVE" if self.cfg.live else "DRY-RUN")
+
+    def emit(self, ev: dict):
+        """Enqueue an event; under overload drop it and count the loss (never block)."""
+        try:
+            self.queue.put_nowait(ev)
+        except asyncio.QueueFull:
+            self.dropped += 1
+            now = time.monotonic()
+            if now - self._drop_logged > 10:
+                self._drop_logged = now
+                log.warning("event queue full: %d event(s) dropped so far", self.dropped)
 
     def request_stop(self):
         if self._stop is not None:
@@ -109,6 +123,7 @@ class Mirage:
         while True:
             await asyncio.sleep(5)
             await asyncio.to_thread(self.ips.reap)
+            self.profiler.expire()
 
     async def _consume(self):
         while True:
@@ -133,7 +148,7 @@ class Mirage:
 
     async def _enforce(self, src, score, label):
         """Block only attributable sources; record why a block was withheld (once)."""
-        prof = self.profiler.p[src]
+        prof = self.profiler.profile(src)
         reason = self.ips.protected_reason(src)
         max_ttl, attribution = None, "handshake"
         if reason is None and not prof.verified:

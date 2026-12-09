@@ -377,7 +377,11 @@ Even redacted, capturing login attempts creates real obligations:
 ### Operational limits
 
 - **Hand-tuned model.** Weights are heuristic and untrained. There is no measured false-positive or false-negative rate.
-- **Unbounded state.** Per-source profiles are never evicted, and password lists grow without limit. A large number of distinct sources could exhaust memory.
+- **Resource limits.**
+  - Bounded `[limits]`: at most `max_sources` profiles (least recently seen evicted first), idle profiles expire after `profile_idle_ttl`, and each profile's collections have fixed maximum sizes.
+  - The event queue is capped at `queue_size`; overflow is dropped and counted rather than growing memory.
+  - Decoy sessions are capped overall (`max_sessions`) and per source (`max_sessions_per_source`). Repeat-offender history is capped and forgotten after a quiet week.
+  - Under a sustained connection flood, events can therefore be dropped: availability is chosen over completeness.
 - **Silent sensor failure.** If `tcpdump` is missing or fails to start, the sensor task ends and the daemon keeps running without SYN detection.
 - **Fatal checkpoint errors.** If the signing key is missing or unreadable, the first checkpoint raises an exception and stops the daemon.
 - **Shallow decoys.** These are low-interaction emulations. A careful attacker can fingerprint them (for example, the SSH decoy never completes key exchange).
@@ -389,8 +393,6 @@ Planned or suggested improvements, **none of which are implemented yet**:
 
 - Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
 - Add a native `nftables` backend with named sets and per-element timeouts.
-- Evict idle profiles and bound per-source memory.
-- Add an option to hash or redact captured passwords before logging.
 - Ship checkpoints to a remote, write-once store, and keep the CA key offline.
 - Use authenticated archive encryption (for example `age`, or GPG).
 - Add a configuration file and systemd unit, and run without root using capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN`).

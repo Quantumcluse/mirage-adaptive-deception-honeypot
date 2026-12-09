@@ -99,5 +99,48 @@ class ProfilerTests(unittest.TestCase):
         self.assertEqual(self.prof.tarpit_delay("10.0.0.13"), round(score * 2.5, 1))
 
 
+
+class ProfilerResourceBoundTests(unittest.TestCase):
+    def test_lru_eviction_caps_number_of_profiles(self):
+        prof = Profiler(max_sources=3)
+        for i in range(10):
+            prof.update({"type": "connect", "src": f"198.51.100.{i}", "port": 2121})
+        self.assertEqual(list(prof.p), ["198.51.100.7", "198.51.100.8", "198.51.100.9"])
+        self.assertEqual(prof.evicted, 7)
+
+    def test_recently_seen_source_survives_eviction(self):
+        prof = Profiler(max_sources=2)
+        prof.update({"type": "connect", "src": "198.51.100.1", "port": 1})
+        prof.update({"type": "connect", "src": "198.51.100.2", "port": 1})
+        prof.update({"type": "connect", "src": "198.51.100.1", "port": 2})  # touch
+        prof.update({"type": "connect", "src": "198.51.100.3", "port": 1})
+        self.assertEqual(set(prof.p), {"198.51.100.1", "198.51.100.3"})
+
+    def test_idle_profiles_expire(self):
+        prof = Profiler(idle_ttl=60)
+        clock = [1000.0]
+        with mock.patch.object(profiler.time, "time", side_effect=lambda: clock[0]):
+            prof.update({"type": "connect", "src": "198.51.100.1", "port": 1})
+            clock[0] += 30
+            prof.update({"type": "connect", "src": "198.51.100.2", "port": 1})
+            clock[0] += 40
+            self.assertEqual(prof.expire(), 1)
+        self.assertEqual(list(prof.p), ["198.51.100.2"])
+
+    def test_per_profile_collections_are_bounded(self):
+        prof = Profiler()
+        for i in range(2000):
+            prof.update({"type": "syn", "src": "198.51.100.9", "port": i + 1})
+            prof.update({"type": "auth", "src": "198.51.100.9", "port": 2121, "pw_fp": str(i)})
+        p = prof.p["198.51.100.9"]
+        self.assertEqual(len(p.ports), profiler.MAX_PORTS)
+        self.assertEqual(len(p.pws), profiler.MAX_PW)
+        self.assertEqual(len(p.times), profiler.MAX_TIMES)
+
+    def test_tarpit_lookup_does_not_create_profiles(self):
+        prof = Profiler()
+        self.assertEqual(prof.tarpit_delay("198.51.100.77"), 0)
+        self.assertEqual(len(prof.p), 0)
+
 if __name__ == "__main__":
     unittest.main()

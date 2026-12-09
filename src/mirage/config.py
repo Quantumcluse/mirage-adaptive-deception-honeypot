@@ -51,6 +51,12 @@ class Config:
     credential_mode: str = _section("credentials", "hmac")
     credential_key_file: str = _section("credentials", "")
     hash_usernames: bool = _section("credentials", False)
+    # [limits]
+    max_sources: int = _section("limits", 10000)
+    profile_idle_ttl: int = _section("limits", 3600)
+    queue_size: int = _section("limits", 10000)
+    max_sessions: int = _section("limits", 256)
+    max_sessions_per_source: int = _section("limits", 16)
     # [vault]
     log_file: str = _section("vault", "/var/lib/mirage/events.jsonl")
     signing_key: str = _section("vault", "/opt/mirage/pki/mirage.key")
@@ -87,6 +93,10 @@ class Config:
                 parse_networks(getattr(self, name))
             except ValueError as e:
                 raise ConfigError(f"invalid address in {name}: {e}") from None
+        for name in ("max_sources", "profile_idle_ttl", "queue_size", "max_sessions",
+                     "max_sessions_per_source"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"{name} must be >= 1")
         if self.syn_block_ttl < 0 or self.max_blocks < 1:
             raise ConfigError("syn_block_ttl must be >= 0 and max_blocks >= 1")
         if not self.bind:
