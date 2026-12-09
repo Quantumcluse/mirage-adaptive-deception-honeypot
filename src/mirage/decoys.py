@@ -72,6 +72,16 @@ def make_handler(port, svc, emit, delay):
     return handle
 
 
-async def start_decoys(emit, delay, bind="0.0.0.0"):
-    return [await asyncio.start_server(make_handler(p, s, emit, delay), bind, p)
-            for p, s in PORTS.items()]
+async def start_decoys(emit, delay, ports=None, bind=("0.0.0.0",)):
+    """Start one listener per (bind address, port). Returns the asyncio servers."""
+    servers = []
+    try:
+        for host in bind:
+            for port, svc in (ports or PORTS).items():
+                servers.append(await asyncio.start_server(
+                    make_handler(port, svc, emit, delay), host, port))
+    except OSError:
+        for s in servers:
+            s.close()
+        raise
+    return servers

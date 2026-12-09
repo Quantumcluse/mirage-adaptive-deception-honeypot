@@ -1,6 +1,5 @@
-#!/usr/bin/env python3
 import base64, json, os, subprocess, sys, tempfile
-from vault import Vault, GENESIS
+from .vault import Vault, GENESIS
 
 
 def verify(log, pub):
@@ -32,9 +31,3 @@ def verify(log, pub):
     return "OK"
 
 
-if __name__ == "__main__":
-    log = sys.argv[1] if len(sys.argv) > 1 else "/var/lib/mirage/events.jsonl"
-    pub = sys.argv[2] if len(sys.argv) > 2 else "/opt/mirage/pki/mirage.pub"
-    res = verify(log, pub)
-    print(("\033[32m" if res == "OK" else "\033[31m") + "VERIFY: " + res + "\033[0m")
-    sys.exit(res != "OK")

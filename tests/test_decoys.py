@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from decoys import BANNERS, make_handler  # noqa: E402
+from mirage.decoys import BANNERS, make_handler  # noqa: E402
 
 
 class DecoyTests(unittest.IsolatedAsyncioTestCase):

@@ -84,13 +84,13 @@ Mirage takes a deception-first approach. Decoy services on dedicated ports have 
 
 | Module | Responsibility |
 |---|---|
-| [`src/mirage.py`](src/mirage.py) | Entry point and orchestrator: CLI, event loop, scoring thresholds, console output, block decisions |
-| [`src/decoys.py`](src/decoys.py) | Decoy protocol handlers and listener start-up |
-| [`src/sensor.py`](src/sensor.py) | `tcpdump` subprocess and output parser for SYN-only probes |
-| [`src/profiler.py`](src/profiler.py) | Per-source behavioral state, feature extraction, logistic scoring, labels, tarpit delay |
-| [`src/ips.py`](src/ips.py) | Firewall enforcement with dry-run, safe-list, escalation and expiry |
-| [`src/vault.py`](src/vault.py) | Append-only hash chain and periodic OpenSSL signatures |
-| [`src/verify.py`](src/verify.py) | Standalone integrity and signature auditor |
+| [`src/mirage/daemon.py`](src/mirage/daemon.py) | Entry point and orchestrator: CLI, event loop, scoring thresholds, console output, block decisions |
+| [`src/mirage/decoys.py`](src/mirage/decoys.py) | Decoy protocol handlers and listener start-up |
+| [`src/mirage/sensor.py`](src/mirage/sensor.py) | `tcpdump` subprocess and output parser for SYN-only probes |
+| [`src/mirage/profiler.py`](src/mirage/profiler.py) | Per-source behavioral state, feature extraction, logistic scoring, labels, tarpit delay |
+| [`src/mirage/ips.py`](src/mirage/ips.py) | Firewall enforcement with dry-run, safe-list, escalation and expiry |
+| [`src/mirage/vault.py`](src/mirage/vault.py) | Append-only hash chain and periodic OpenSSL signatures |
+| [`src/mirage/verify.py`](src/mirage/verify.py) | Standalone integrity and signature auditor |
 
 See [docs/architecture.md](docs/architecture.md) for record formats and a closer look at each component.
 
@@ -110,7 +110,7 @@ Console output is colour-coded by score: green below 0.35, yellow from 0.35 to 0
 
 ## Behavioral threat profiling
 
-[`profiler.py`](src/profiler.py) keeps a per-source profile: the last 200 event timestamps, the distinct ports contacted, the submitted passwords, detected tool signatures and the authentication count. It computes six features in [0, 1]:
+[`profiler.py`](src/mirage/profiler.py) keeps a per-source profile: the last 200 event timestamps, the distinct ports contacted, the submitted passwords, detected tool signatures and the authentication count. It computes six features in [0, 1]:
 
 | Feature | Signal | Weight |
 |---|---|---|
@@ -144,7 +144,7 @@ How the current weights behave, as covered by the unit tests:
 
 **Decoy realism and safety.** The banners imitate old, attractive targets (`OpenSSH_5.3`, `ProFTPD 1.3.3c`, Ubuntu 10.04 Telnet, a "Router Admin" web page). Every login fails. No input is ever interpreted, executed or used to build a file path. Idle connections close after 15 s.
 
-**Intrusion prevention** ([`ips.py`](src/ips.py)):
+**Intrusion prevention** ([`ips.py`](src/mirage/ips.py)):
 
 - **Backends:** `iptables` (a dedicated `MIRAGE` chain jumped to from `INPUT`) or `firewalld` (a timed rich rule).
 - **Escalation:** each repeat block of the same source lasts `300 s × 4ⁿ` (5 min, 20 min, 80 min, …), capped at 24 h.
@@ -162,7 +162,7 @@ How the current weights behave, as covered by the unit tests:
 
 **Signed checkpoints.** Anyone with write access could recompute a whole hash chain, so every 5 records (and at shutdown) the daemon signs the current chain head with an RSA-2048 key (`openssl dgst -sha256 -sign`). It appends `<record-count> <head-hash> <base64 signature>` to `events.jsonl.checkpoints`. The signing certificate is issued by a local Root CA ([`scripts/setup_pki.sh`](scripts/setup_pki.sh)).
 
-**Verification.** [`verify.py`](src/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `CHECKPOINT N does not match chain` or `BAD SIGNATURE at checkpoint N`, and exits non-zero on failure.
+**Verification.** [`verify.py`](src/mirage/verify.py) recomputes the whole chain and checks every checkpoint against it and against the public key. It reports `OK`, `TAMPERED record N`, `BROKEN CHAIN at record N`, `CHECKPOINT N does not match chain` or `BAD SIGNATURE at checkpoint N`, and exits non-zero on failure.
 
 **Hardening and sealing.**
 
@@ -183,8 +183,10 @@ How the current weights behave, as covered by the unit tests:
 
 ```
 mirage-adaptive-deception-honeypot/
-├── src/
-│   ├── mirage.py          # daemon entry point / orchestrator
+├── src/mirage/
+│   ├── cli.py             # `mirage` command (run, verify)
+│   ├── config.py          # INI configuration + validation
+│   ├── daemon.py          # orchestrator: event loop, scoring, enforcement, shutdown
 │   ├── decoys.py          # SSH, FTP, Telnet, HTTP decoy handlers
 │   ├── sensor.py          # tcpdump-based SYN sensor
 │   ├── profiler.py        # behavioral scoring model
@@ -199,6 +201,7 @@ mirage-adaptive-deception-honeypot/
 ├── tests/                 # unit and loopback-only integration tests
 ├── docs/
 │   └── architecture.md    # component and data-format reference
+├── pyproject.toml         # package metadata; `mirage` console command
 ├── requirements.txt       # no third-party deps; lists system tools
 ├── .gitignore
 └── .gitattributes
@@ -220,9 +223,7 @@ sudo dnf install -y python3 openssl tcpdump iptables-nft e2fsprogs
 
 git clone https://github.com/Quantumcluse/mirage-adaptive-deception-honeypot.git
 cd mirage-adaptive-deception-honeypot
-chmod +x scripts/*.sh src/mirage.py src/verify.py
-
-# No pip install is needed; requirements.txt documents that there are no third-party packages.
+sudo python3 -m pip install .     # installs the `mirage` command; no third-party packages
 
 # 1. Create the local PKI (writes keys to /opt/mirage/pki, mode 0700/0600)
 sudo ./scripts/setup_pki.sh
@@ -260,13 +261,13 @@ These are constants in the source, changed by editing code:
 ```bash
 # Dry-run (recommended first): decoys, sensor, profiling and logging are active,
 # firewall commands are printed but NOT executed
-sudo python3 src/mirage.py --safe <your-admin-ip>
+sudo mirage run --safe <your-admin-ip>
 
 # Live enforcement
-sudo python3 src/mirage.py --live --safe <your-admin-ip>
+sudo mirage run --live --safe <your-admin-ip>
 
 # firewalld hosts
-sudo python3 src/mirage.py --live --backend firewalld --safe <your-admin-ip>
+sudo mirage run --live --backend firewalld --safe <your-admin-ip>
 ```
 
 Stop the daemon with `Ctrl+C`. In live `iptables` mode it flushes the `MIRAGE` chain, and it always writes a final signed checkpoint.
@@ -274,8 +275,8 @@ Stop the daemon with `Ctrl+C`. In live `iptables` mode it flushes the `MIRAGE` c
 **Verify the evidence log:**
 
 ```bash
-sudo python3 src/verify.py                                   # default paths
-python3 src/verify.py /path/events.jsonl /path/mirage.pub    # explicit
+sudo mirage verify                                   # default paths
+mirage verify /path/events.jsonl /path/mirage.pub  # explicit
 ```
 
 **Seal and rotate the evidence** (stop the daemon first, because it keeps the chain head in memory):
@@ -308,7 +309,7 @@ The suite covers the following. It never starts `tcpdump`, never changes firewal
 
 Use an **isolated lab network** (for example two VMs on a host-only network) that you own:
 
-1. On the Mirage VM, start in dry-run first: `sudo python3 src/mirage.py --safe <admin-ip>`.
+1. On the Mirage VM, start in dry-run first: `sudo mirage run --safe <admin-ip>`.
 2. On a separate test VM, run:
    ```bash
    ./scripts/demo_attack.sh <mirage-vm-ip> brute   # Hydra against the FTP decoy, synthetic wordlist
@@ -316,7 +317,7 @@ Use an **isolated lab network** (for example two VMs on a host-only network) tha
    ```
    `demo_attack.sh` writes a small, well-known password list to `/tmp/mirage_pw.txt` and uses the username `admin`. These are synthetic values; never substitute real credentials.
 3. Watch the score climb, the tarpit engage and the `BLOCKED` decision appear. Then repeat with `--live` to confirm the `DROP` (the script's final `curl` should time out).
-4. Run `verify.py` and expect `VERIFY: OK`. Then edit one byte of a record and run it again to see tamper detection.
+4. Run `mirage verify` and expect `VERIFY: OK`. Then edit one byte of a record and run it again to see tamper detection.
 
 > **Note:** because safe-listed sources are ignored entirely, a loopback-only demonstration with the default `--safe 127.0.0.1` produces no scoring or blocking. Use a second machine, or (on a disposable VM only) remove `127.0.0.1` from the safe list.
 

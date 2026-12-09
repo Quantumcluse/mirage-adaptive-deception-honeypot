@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from sensor import PAT  # noqa: E402
+from mirage.sensor import PAT  # noqa: E402
 
 
 class SensorParserTests(unittest.TestCase):

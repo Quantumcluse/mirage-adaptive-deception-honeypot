@@ -7,8 +7,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import profiler  # noqa: E402
-from profiler import BIAS, W, Profiler  # noqa: E402
+from mirage import profiler  # noqa: E402
+from mirage.profiler import BIAS, W, Profiler  # noqa: E402
 
 BLOCK = 0.70  # mirrors mirage.BLOCK
 

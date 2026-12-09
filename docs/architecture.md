@@ -1,10 +1,10 @@
 # Architecture reference
 
-This document describes Project Mirage's internal components and data formats in more detail than the [README](../README.md). It reflects the code in `src/` as it stands.
+This document describes Project Mirage's internal components and data formats in more detail than the [README](../README.md). It reflects the code in `src/mirage/` as it stands.
 
 ## Concurrency model
 
-`mirage.py` runs one `asyncio` event loop with:
+`daemon.py` runs one `asyncio` event loop with:
 
 - four `asyncio.start_server` listeners (one per decoy), each handling connections concurrently
 - a `syn_sensor` task that reads `tcpdump` output line by line

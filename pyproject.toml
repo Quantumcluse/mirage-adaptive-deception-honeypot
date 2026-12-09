@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mirage-honeypot"
+dynamic = ["version"]
+description = "Adaptive deception honeypot with behavioral attacker profiling, adaptive tarpitting and cryptographic forensic logging."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Security",
+    "Framework :: AsyncIO",
+]
+
+[project.scripts]
+mirage = "mirage.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "mirage.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

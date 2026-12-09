@@ -13,8 +13,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from vault import GENESIS, Vault  # noqa: E402
-from verify import verify  # noqa: E402
+from mirage.vault import GENESIS, Vault  # noqa: E402
+from mirage.verify import verify  # noqa: E402
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl CLI not available")
