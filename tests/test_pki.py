@@ -176,6 +176,16 @@ class PKITests(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertTrue(any("revoked" in e for e in res.errors), res.errors)
 
+    def test_expired_crl_fails_chain_check(self):
+        # the CA's CRL is valid for 30 days; evaluated later it must not be trusted
+        self._issue()
+        p = self.pki_dir
+        later = int(time.time()) + 40 * 86400
+        ok, msg = pki.verify_chain(os.path.join(p, "signing.crt"), os.path.join(p, "ca.crt"),
+                                   os.path.join(p, "crl.pem"), attime=later)
+        self.assertFalse(ok)
+        self.assertIn("CRL has expired", msg)
+
     def test_ca_certificate_cannot_be_used_for_signing(self):
         os.makedirs(self.pki_dir)
         shutil.copyfile(os.path.join(self.ca, "ca.crt"), os.path.join(self.pki_dir, "signing.crt"))

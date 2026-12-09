@@ -1,11 +1,10 @@
 # Project Mirage has no third-party Python dependencies.
-# It uses only the Python standard library (Python >= 3.9 is required
-# for asyncio.to_thread).
+# It uses only the Python standard library (Python >= 3.10).
 #
 # Required system tools (install via your Linux package manager):
 #   openssl            - checkpoint signing/verification, PKI, archive encryption
 #   tcpdump            - passive SYN sensor
-#   iptables or firewalld (firewall-cmd) - IPS enforcement (only with --live)
+#   iptables or firewalld (firewall-cmd) - IPS enforcement (only when live = true)
 #   e2fsprogs (chattr, lsattr) - append-only log protection (scripts/harden.sh)
 #
 # Optional, for controlled demonstrations only (scripts/demo_attack.sh):
