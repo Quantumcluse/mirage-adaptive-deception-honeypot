@@ -150,6 +150,30 @@ def _cmd_pki(args) -> int:
     return 0
 
 
+def _cmd_archive(args) -> int:
+    from . import archive
+
+    try:
+        if args.arc_cmd == "seal":
+            out = archive.seal(args.log, args.out_dir, _passphrase(args, confirm=True),
+                               rotate=args.rotate)
+            print(f"sealed and verified: {out}")
+            if args.rotate:
+                print("live log and checkpoints truncated; a new chain starts on next start")
+        elif args.arc_cmd == "verify":
+            header = archive.authenticate(args.archive, _passphrase(args))
+            print(f"AUTHENTIC: {len(header['files'])} file(s), created {header['created']}")
+            for name, meta in sorted(header["files"].items()):
+                print(f"  {name}  {meta['size']} bytes  sha256={meta['sha256']}")
+        elif args.arc_cmd == "open":
+            archive.open_archive(args.archive, args.out, _passphrase(args))
+            print(f"authenticated, decrypted and checked into {args.out}")
+    except (archive.ArchiveError, OSError) as e:
+        print(f"mirage archive: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_credential_key(args) -> int:
     from .redact import CredentialRedactor
 
@@ -270,6 +294,23 @@ def build_parser() -> argparse.ArgumentParser:
     h.set_defaults(func=_cmd_health)
 
     _add_pki_parser(sub)
+
+    a = sub.add_parser("archive", help="authenticated encrypted evidence archives")
+    asub = a.add_subparsers(dest="arc_cmd", required=True)
+    s = asub.add_parser("seal", help="archive the evidence log (and optionally rotate it)")
+    s.add_argument("--log", default="/var/lib/mirage/events.jsonl")
+    s.add_argument("--out-dir", default="/var/lib/mirage/archive")
+    s.add_argument("--rotate", action="store_true",
+                   help="truncate the live log after the archive is verified (daemon stopped)")
+    s.add_argument("--passphrase-env", metavar="VAR")
+    for cmd, desc in (("verify", "check an archive's authenticity without extracting"),
+                      ("open", "authenticate, decrypt and extract an archive")):
+        s = asub.add_parser(cmd, help=desc)
+        s.add_argument("archive")
+        s.add_argument("--passphrase-env", metavar="VAR")
+        if cmd == "open":
+            s.add_argument("--out", required=True, help="new or empty output directory")
+    a.set_defaults(func=_cmd_archive)
 
     k = sub.add_parser("credential-key", help="create a persistent credential fingerprint key")
     k.add_argument("path")

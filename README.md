@@ -188,7 +188,11 @@ Each checkpoint is a JSON line in `events.jsonl.checkpoints` containing a sequen
 **Hardening and sealing.**
 
 - [`scripts/harden.sh`](scripts/harden.sh) creates `/var/lib/mirage` with mode `0700` and owner-only log files, and makes the log files append-only with `chattr +a`.
-- [`scripts/seal.sh`](scripts/seal.sh) rotates the evidence. It compresses the log and checkpoints and encrypts them with `openssl enc -aes-256-cbc -pbkdf2 -salt` into `archive/`. It records SHA-256 sums, then truncates the live files and re-applies `+a`.
+- `mirage archive seal` (wrapped by [`scripts/seal.sh`](scripts/seal.sh), which also lifts and restores `+a`) writes an **authenticated** encrypted archive using encrypt-then-MAC:
+  - **Encryption:** AES-256-CTR via `openssl enc`, key from PBKDF2-SHA256 at 600k iterations.
+  - **Authentication:** HMAC-SHA256 with an independent key, covering the header (including a SHA-256 manifest of every file) and the ciphertext.
+  - **Before rotating:** the archive is fully re-opened and checked before the live log is truncated, and `archive/INDEX` records the archive's hash and the final chain head.
+  - **Opening:** `mirage archive open` verifies the MAC *before* decrypting, then extracts only manifest-listed regular files whose hashes match, rejecting path traversal and links.
 
 ## Technology stack
 
@@ -306,11 +310,13 @@ mirage verify /path/events.jsonl --pki-dir /path/to/public-pki --strict \
 **Seal and rotate the evidence** (stop the daemon first, because it keeps the chain head in memory):
 
 ```bash
-read -rs MIRAGE_PASS && export MIRAGE_PASS
-sudo -E ./scripts/seal.sh
-unset MIRAGE_PASS
-# decrypt later:
-openssl enc -d -aes-256-cbc -pbkdf2 -in archive/mirage-<date>.tgz.enc | tar xzf -
+sudo systemctl stop mirage        # or stop the foreground daemon
+sudo ./scripts/seal.sh            # prompts for the archive passphrase
+
+# later, on an analysis machine:
+mirage archive verify mirage-<timestamp>.marc           # authenticity only
+mirage archive open mirage-<timestamp>.marc --out case-42/
+mirage verify case-42/events.jsonl --pki-dir <public pki copy> --strict
 ```
 
 ## Safe testing and demonstration
@@ -380,8 +386,8 @@ Even redacted, capturing login attempts creates real obligations:
 
 - **Root on the sensor can still sign.** The signing key must be readable by the daemon, so an attacker with root on the sensor can sign a forged continuation. Keep the CA offline, and anchor checkpoints off-host so history before the compromise stays provable.
 - **Unsigned window.** Records are unsigned for at most `checkpoint_interval` seconds or `checkpoint_every` records. Records removed inside that window, together with any later checkpoint, are only detectable with an external anchor. `mirage verify --strict` fails if any record is unsigned.
-- Archives use AES-256-CBC (what `openssl enc` supports), which provides confidentiality but not authentication. `SHA256SUMS` is stored next to the archives, so it isn't an integrity guarantee on its own.
-- `MIRAGE_PASS` is passed in the environment and is visible to privileged processes while `seal.sh` runs.
+- Archive passphrases are passed to OpenSSL through its environment. Unlike the command line, that's readable only by the same user and root, but it isn't invisible to root. Archives are processed in memory during extraction; very large logs should be rotated more often.
+- Archives from versions before 0.2 (`*.tgz.enc`, AES-256-CBC without authentication) can still be decrypted with `openssl enc -d`, but they cannot be authenticated.
 
 ### Operational limits
 
@@ -403,5 +409,4 @@ Planned or suggested improvements, **none of which are implemented yet**:
 - Train the profiler weights (logistic regression) or add an anomaly model on labelled captures, and publish evaluation metrics.
 - Add a native `nftables` backend with named sets and per-element timeouts.
 - Ship checkpoints to a dedicated remote, write-once store (currently: mirror file and syslog).
-- Use authenticated archive encryption (for example `age`, or GPG).
 - Add a configuration file and systemd unit, and run without root using capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN`).
