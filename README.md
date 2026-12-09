@@ -382,7 +382,7 @@ Even redacted, capturing login attempts creates real obligations:
   - The event queue is capped at `queue_size`; overflow is dropped and counted rather than growing memory.
   - Decoy sessions are capped overall (`max_sessions`) and per source (`max_sessions_per_source`). Repeat-offender history is capped and forgotten after a quiet week.
   - Under a sustained connection flood, events can therefore be dropped: availability is chosen over completeness.
-- **Silent sensor failure.** If `tcpdump` is missing or fails to start, the sensor task ends and the daemon keeps running without SYN detection.
+- **Sensor supervision.** `tcpdump` is supervised. A missing binary, missing privileges or a crash is logged with tcpdump's own error output, reported in the health file, and retried with exponential backoff. With `[sensor] mode = required` the daemon stops instead of running without SYN detection. Run `mirage health` (exit code 0 ok, 1 degraded, 2 failed or stale) to check status from monitoring or systemd.
 - **Fatal checkpoint errors.** If the signing key is missing or unreadable, the first checkpoint raises an exception and stops the daemon.
 - **Shallow decoys.** These are low-interaction emulations. A careful attacker can fingerprint them (for example, the SSH decoy never completes key exchange).
 - **Platform coverage.** The automated tests run on any OS with Python and OpenSSL. The live daemon, sensor and firewall integration are Linux-only and are **not** covered by the automated tests.
@@ -396,4 +396,3 @@ Planned or suggested improvements, **none of which are implemented yet**:
 - Ship checkpoints to a remote, write-once store, and keep the CA key offline.
 - Use authenticated archive encryption (for example `age`, or GPG).
 - Add a configuration file and systemd unit, and run without root using capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN`).
-- Monitor sensor health and fail loudly on startup errors.

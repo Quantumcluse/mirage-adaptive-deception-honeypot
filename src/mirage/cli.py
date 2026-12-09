@@ -53,6 +53,14 @@ def _cmd_verify(args) -> int:
     return 0 if res.ok else 1
 
 
+def _cmd_health(args) -> int:
+    from .health import check
+
+    code, msg = check(args.file, args.max_age)
+    print(msg)
+    return code
+
+
 def _cmd_credential_key(args) -> int:
     from .redact import CredentialRedactor
 
@@ -87,6 +95,13 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("log", nargs="?", default="/var/lib/mirage/events.jsonl")
     v.add_argument("pubkey", nargs="?", default="/opt/mirage/pki/mirage.pub")
     v.set_defaults(func=_cmd_verify)
+
+    h = sub.add_parser("health", help="check a running daemon's health file "
+                       "(exit 0 ok, 1 degraded, 2 failed/stale)")
+    h.add_argument("--file", default="/run/mirage/health.json")
+    h.add_argument("--max-age", type=float, default=30.0,
+                   help="seconds after which the file counts as stale")
+    h.set_defaults(func=_cmd_health)
 
     k = sub.add_parser("credential-key", help="create a persistent credential fingerprint key")
     k.add_argument("path")

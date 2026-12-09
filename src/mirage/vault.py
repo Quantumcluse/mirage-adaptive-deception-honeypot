@@ -79,6 +79,7 @@ class Vault:
         self.path, self.key, self.every, self.fsync = path, key, every, fsync
         self.lock = threading.Lock()
         self.prev, self.n, self.signed_n = GENESIS, 0, 0
+        self.last_checkpoint: float | None = None
         self._lockfile = None
         self._acquire_writer_lock()
         if os.path.exists(path):  # on restart, continue the existing chain
@@ -162,3 +163,4 @@ class Vault:
             if self.fsync:
                 os.fsync(f.fileno())
         self.signed_n = self.n
+        self.last_checkpoint = time.time()

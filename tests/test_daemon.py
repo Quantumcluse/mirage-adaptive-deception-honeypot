@@ -45,10 +45,10 @@ class FakeIPS:
 
 def make(protected=(), **cfg_kw):
     cfg = Config(bind=["127.0.0.1"], ssh_port=0, ftp_port=0, telnet_port=0, http_port=0,
-                 color=False, **cfg_kw)
+                 color=False, sensor_mode="off", health_file="", **cfg_kw)
     # port 0 is only valid for tests: avoid validate()
     vault, ips = FakeVault(), FakeIPS(protected)
-    app = Mirage(cfg, vault=vault, ips=ips, profiler=Profiler(), sensor=None)
+    app = Mirage(cfg, vault=vault, ips=ips, profiler=Profiler())
     return app, vault, ips
 
 

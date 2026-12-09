@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import os
 import signal
 import sys
 import time
@@ -13,7 +14,8 @@ from .decoys import SessionLimiter, start_decoys
 from .ips import IPS, discover_infrastructure, parse_networks
 from .profiler import Profiler
 from .redact import CredentialRedactor, clean
-from .sensor import syn_sensor
+from .health import write_atomic
+from .sensor import SynSensor
 from .vault import Vault
 
 log = logging.getLogger("mirage")
@@ -25,7 +27,7 @@ COLORS = {"LOW": "\033[32m", "MID": "\033[33m", "HI": "\033[31m", "END": "\033[0
 class Mirage:
     """One running instance. Components can be injected for testing."""
 
-    def __init__(self, cfg, *, vault=None, ips=None, profiler=None, sensor=syn_sensor,
+    def __init__(self, cfg, *, vault=None, ips=None, profiler=None, sensor_command=None,
                  redactor=None):
         self.cfg = cfg
         self.redactor = redactor or CredentialRedactor.from_file(
@@ -38,7 +40,12 @@ class Mirage:
         self.limiter = SessionLimiter(cfg.max_sessions, cfg.max_sessions_per_source)
         self.dropped = 0
         self._drop_logged = 0.0
-        self.sensor = sensor
+        self.sensor_command = sensor_command
+        self.sensor: SynSensor | None = None
+        self.started = time.time()
+        self.exit_code = 0
+        self.failure: str | None = None
+        self.vault_error: str | None = None
         self.color = cfg.color and sys.stderr.isatty()
         self.queue: asyncio.Queue | None = None
         self.servers: list = []
@@ -69,9 +76,11 @@ class Mirage:
         self.servers = await start_decoys(self.emit, self.profiler.tarpit_delay,
                                           ports=ports, bind=self.cfg.bind,
                                           redactor=self.redactor, limiter=self.limiter)
-        if self.sensor is not None:
-            self.tasks.append(asyncio.create_task(self.sensor(self.emit, set(ports)),
-                                                  name="sensor"))
+        if self.cfg.sensor_mode != "off":
+            self.sensor = SynSensor(self.emit, set(ports), command=self.sensor_command,
+                                    interface=self.cfg.interface)
+            self.tasks.append(asyncio.create_task(self.sensor.run(), name="sensor"))
+        self.tasks.append(asyncio.create_task(self._health_loop(), name="health"))
         self.tasks.append(asyncio.create_task(self._reaper(), name="reaper"))
         self.tasks.append(asyncio.create_task(self._consume(), name="consumer"))
         log.info("Mirage up | decoys %s on %s | mode=%s", sorted(ports), " ".join(self.cfg.bind),
@@ -87,6 +96,12 @@ class Mirage:
             if now - self._drop_logged > 10:
                 self._drop_logged = now
                 log.warning("event queue full: %d event(s) dropped so far", self.dropped)
+
+    def fail(self, reason: str):
+        log.critical("%s; shutting down", reason)
+        self.exit_code = 1
+        self.failure = reason
+        self.request_stop()
 
     def request_stop(self):
         if self._stop is not None:
@@ -118,6 +133,69 @@ class Mirage:
                 self.vault.close()
         log.info("Mirage stopped")
 
+    # -- health --------------------------------------------------------------
+    def health(self) -> dict:
+        problems = []
+        components = {
+            "decoys": {"listeners": len(self.servers), "active_sessions": self.limiter.count,
+                       "rejected_sessions": self.limiter.rejected},
+            "queue": {"size": self.queue.qsize() if self.queue else 0,
+                      "max": self.cfg.queue_size, "dropped": self.dropped},
+            "profiler": {"sources": len(self.profiler.p),
+                         "evicted": getattr(self.profiler, "evicted", 0)},
+            "ips": {"mode": "live" if self.cfg.live else "dry-run",
+                    "backend": self.cfg.backend,
+                    "active_blocks": getattr(self.ips, "active", 0),
+                    "failures": getattr(self.ips, "failures", 0)},
+            "vault": {"records": getattr(self.vault, "n", None),
+                      "signed": getattr(self.vault, "signed_n", None),
+                      "last_checkpoint": getattr(self.vault, "last_checkpoint", None),
+                      "error": self.vault_error},
+        }
+        if self.sensor is not None:
+            components["sensor"] = self.sensor.health()
+            if self.sensor.state != "running":
+                problems.append(f"sensor {self.sensor.state}: {self.sensor.last_error}")
+        else:
+            components["sensor"] = {"state": "disabled"}
+        if self.dropped:
+            problems.append(f"{self.dropped} event(s) dropped under load")
+        if components["ips"]["failures"]:
+            problems.append(f"{components['ips']['failures']} firewall command(s) failed")
+        if self.vault_error:
+            problems.append(f"vault: {self.vault_error}")
+        if self.failure:
+            problems.insert(0, self.failure)
+        failed = self.failure is not None or self.vault_error is not None or (
+            self.cfg.sensor_mode == "required" and self.sensor is not None
+            and self.sensor.state == "unavailable")
+        status = "failed" if failed else "degraded" if problems else "ok"
+        return {"status": status, "problems": problems, "time": time.time(),
+                "pid": os.getpid(), "uptime": round(time.time() - self.started, 1),
+                "components": components}
+
+    async def _health_loop(self):
+        while True:
+            if self.sensor is not None:
+                self.sensor.state_changed.clear()
+            report = self.health()
+            if (self.cfg.sensor_mode == "required" and self.sensor is not None
+                    and self.sensor.state == "unavailable"):
+                self.fail(f"required SYN sensor unavailable: {self.sensor.last_error}")
+            if self.cfg.health_file:
+                try:
+                    await asyncio.to_thread(write_atomic, self.cfg.health_file, report)
+                except OSError as e:
+                    log.warning("cannot write health file %s: %s", self.cfg.health_file, e)
+            waiters = [asyncio.create_task(asyncio.sleep(self.cfg.health_interval))]
+            if self.sensor is not None:
+                waiters.append(asyncio.create_task(self.sensor.state_changed.wait()))
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waiters:
+                    w.cancel()
+
     # -- event processing ------------------------------------------------
     async def _reaper(self):
         while True:
@@ -130,10 +208,12 @@ class Mirage:
             ev = await self.queue.get()
             try:
                 await self.handle(ev)
-            except Exception:
+            except OSError as e:  # evidence can no longer be recorded safely
+                self.vault_error = f"cannot write evidence: {e}"
+                self.fail(self.vault_error)
+            except Exception as e:
                 log.exception("failed to process event %r", ev.get("type"))
-                if isinstance(sys.exc_info()[1], OSError):
-                    self.request_stop()  # evidence can no longer be recorded safely
+                self.vault_error = f"{type(e).__name__}: {e}"
 
     async def handle(self, ev: dict):
         src = ev["src"]
@@ -198,4 +278,10 @@ async def run(cfg) -> int:
         await app.wait()
     finally:
         await app.stop()
-    return 0
+        if cfg.health_file:
+            report = app.health()
+            report["status"] = "failed"
+            report["problems"] = [app.failure or "daemon stopped"]
+            with contextlib.suppress(OSError):
+                write_atomic(cfg.health_file, report)
+    return app.exit_code

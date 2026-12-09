@@ -30,6 +30,11 @@ class Config:
     # [daemon]
     log_level: str = _section("daemon", "INFO")
     color: bool = _section("daemon", True)
+    health_file: str = _section("daemon", "/run/mirage/health.json")
+    health_interval: int = _section("daemon", 10)
+    # [sensor]
+    sensor_mode: str = _section("sensor", "auto")
+    interface: str = _section("sensor", "any")
     # [decoys]
     bind: list = _section("decoys", factory=lambda: ["0.0.0.0", "::"])
     ssh_port: int = _section("decoys", 2222)
@@ -99,6 +104,10 @@ class Config:
                 raise ConfigError(f"{name} must be >= 1")
         if self.syn_block_ttl < 0 or self.max_blocks < 1:
             raise ConfigError("syn_block_ttl must be >= 0 and max_blocks >= 1")
+        if self.sensor_mode not in ("auto", "required", "off"):
+            raise ConfigError("sensor_mode must be auto, required or off")
+        if self.health_interval < 1:
+            raise ConfigError("health_interval must be >= 1")
         if not self.bind:
             raise ConfigError("at least one bind address is required")
         return self
