@@ -31,6 +31,7 @@ Mirage is a single asynchronous Python daemon for Linux:
 - [Security considerations and limitations](#security-considerations-and-limitations)
 - [Project structure](#project-structure)
 - [Roadmap](#roadmap)
+- [License](#license)
 
 More detail: [docs/architecture.md](docs/architecture.md) (design, data formats, trade-offs) and [docs/operations.md](docs/operations.md) (deployment, PKI, firewall rollback, health, troubleshooting).
 
@@ -314,3 +315,7 @@ Not implemented yet:
 - Ship checkpoints to a dedicated remote write-once store (currently a mirror file and syslog).
 - Run the daemon as an unprivileged user with ambient capabilities, with signing in a separate process or a hardware token.
 - Higher-interaction decoys (for example, a real SSH key exchange).
+
+## License
+
+Released under the [MIT License](LICENSE).
