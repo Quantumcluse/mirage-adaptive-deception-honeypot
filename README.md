@@ -1,5 +1,7 @@
 # Project Mirage
 
+[![tests](https://github.com/Quantumcluse/mirage-adaptive-deception-honeypot/actions/workflows/tests.yml/badge.svg)](https://github.com/Quantumcluse/mirage-adaptive-deception-honeypot/actions/workflows/tests.yml) ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Platform: Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 **Adaptive Deception Honeypot & Attacker Profiler**
 
 An adaptive network deception and intrusion prevention system featuring decoy services, behavioral attacker profiling, adaptive tarpitting, and cryptographic forensic logging.
